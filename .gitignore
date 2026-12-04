@@ -1,0 +1,9 @@
+/target
+/result*
+*.key
+*.pem
+!crates/**/testdata/*.pem
+.devenv*
+devenv.local.nix
+.direnv
+.pre-commit-config.yaml

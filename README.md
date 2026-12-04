@@ -1,0 +1,59 @@
+# orbitae
+
+A WireGuard mesh agent for a multi-site Kubernetes cluster spanning VPSes, bare metal, and homelabs behind NAT.
+Node identity comes from certificates alone: there are no hardcoded IPs.
+
+## Model
+
+- **Identity.** Each node has an Ed25519 identity key and an X25519 WireGuard key.
+  The CA issues an X.509 cert that binds:
+  - the node name (CN, also `<name>.<mesh-domain>`),
+  - the mesh IP (SAN iPAddress),
+  - the WireGuard key and roles (custom extensions under a placeholder PEN; see TODO).
+- **Allocation (lighthouses).** `POST /v1/enroll` is served behind a load balancer and works only when the store has quorum (etcd).
+  - Idempotent per identity (`sha256(identity pubkey)`).
+  - The one-time join token is consumed in the same transaction.
+  - IPs are never reused.
+  - In the minority it returns `503` with `Retry-After`.
+- **Announcements.** Nodes sign "where I am" records. Lighthouses relay them without being trusted: the highest `seq` wins, records expire, and no consensus is needed.
+- **Paths.** Each peer is punched first, then goes Direct (the kernel roams the endpoint) or Relayed (sticky relay, backoff, rotating candidate endpoints).
+  The WireGuard planner never puts an identical prefix on two peers.
+
+## Crates
+
+| crate | what |
+|---|---|
+| `orbitae-core` | keys, CSR, CA issuing, cert verification, signed announcements, registry |
+| `orbitae-alloc` | allocator + `AllocStore` (in-memory with fault injection; etcd behind `--features etcd`) |
+| `orbitae-wg` | desired-state planner, fake backend, Linux kernel backend (netlink) |
+| `orbitae-nat` | path state machine (punch → direct / relayed) |
+| `orbitae` | CLI: `ca init`, `lighthouse`, `enroll`, `agent` |
+
+## Develop
+
+```bash
+direnv allow        # or: devenv shell
+devenv up           # local single-member etcd
+check-all           # fmt + clippy + tests
+cargo test -p orbitae-alloc --features etcd   # with ORBITAE_ETCD set (devenv sets it)
+vm-test             # Kiri VM: kernel WireGuard test + two-site mesh (netns) ping test
+```
+
+## Roadmap / TODO
+
+1. ~~Signed records + cert issuance~~
+2. ~~Allocator on etcd, idempotency, fault-injection tests~~ (turmoil simulation still pending)
+3. ~~wg0 via netlink~~
+4. Hole punching + routed relay:
+   - Done: the path state machine; announce/fetch through lighthouses (`/v1/announce`, `/v1/peers`, `--gossip` between lighthouses).
+     Agents verify every record locally.
+     Candidate endpoints are the lighthouse-observed IP + `wg_port`, then the advertised addresses.
+   - Missing: WireGuard-observed endpoints (the real NAT port, for NATs that rewrite ports); relay-side forwarding/nftables.
+5. Later: openraft store, UDP-forwarding relay.
+
+Also open:
+- TLS + rate limiting on the lighthouse
+- full chain verification (rustls-webpki)
+- a real IANA PEN to replace `1.3.6.1.4.1.99999`
+- sd-notify
+- flake + NixOS module + nixosTest

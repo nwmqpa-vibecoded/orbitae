@@ -1,0 +1,28 @@
+[package]
+name = "orbitae-alloc"
+description = "Idempotent, quorum-backed mesh IP allocation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# etcd backend. Needs `protoc` at build time (provided by devenv).
+etcd = ["dep:etcd-client", "dep:tonic"]
+
+[dependencies]
+orbitae-core.workspace = true
+async-trait.workspace = true
+ipnet.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+etcd-client = { version = "0.21", optional = true }
+# Same version etcd-client uses; only for matching gRPC status codes.
+tonic = { version = "0.14", optional = true, default-features = false }
+
+[dev-dependencies]
+tokio.workspace = true

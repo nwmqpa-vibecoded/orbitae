@@ -1,0 +1,11 @@
+[package]
+name = "orbitae-nat"
+description = "Path selection (direct, hole-punched, relayed) for orbitae peers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+orbitae-wg.workspace = true
+ipnet.workspace = true
+tracing.workspace = true

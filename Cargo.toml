@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+orbitae-core = { path = "crates/orbitae-core" }
+orbitae-alloc = { path = "crates/orbitae-alloc" }
+orbitae-wg = { path = "crates/orbitae-wg" }
+orbitae-nat = { path = "crates/orbitae-nat" }
+
+anyhow = "1"
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8", "pem"] }
+ipnet = { version = "2", features = ["serde"] }
+postcard = { version = "1", features = ["use-std"] }
+rand = "0.8"
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "x509-parser"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+time = "0.3"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+x509-parser = { version = "0.18", features = ["verify"] }
+zeroize = "1"
+
+[profile.release]
+lto = "thin"

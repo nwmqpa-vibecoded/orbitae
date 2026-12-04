@@ -1,0 +1,32 @@
+[package]
+name = "orbitae"
+description = "orbitae mesh agent: lighthouse, enrolment and node agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+etcd = ["orbitae-alloc/etcd"]
+
+[dependencies]
+orbitae-core.workspace = true
+orbitae-alloc.workspace = true
+orbitae-wg.workspace = true
+orbitae-nat.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+clap.workspace = true
+ipnet.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

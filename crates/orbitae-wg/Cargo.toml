@@ -1,0 +1,15 @@
+[package]
+name = "orbitae-wg"
+description = "Declarative control of the kernel WireGuard interface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ipnet.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+# Apache-2.0 (wireguard-control is LGPL-2.1, awkward for static Rust binaries).
+[target.'cfg(target_os = "linux")'.dependencies]
+defguard_wireguard_rs = { version = "0.12", default-features = false }

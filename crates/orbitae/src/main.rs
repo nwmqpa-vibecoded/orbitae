@@ -1,0 +1,117 @@
+//! `orbitae`: the mesh agent.
+//!
+//! ```text
+//! orbitae ca init        create a development CA
+//! orbitae lighthouse     enrolment API (allocation + certificate issuing)
+//! orbitae enroll         first-boot enrolment of a node
+//! orbitae agent          run the node agent (wg0 + paths)
+//! ```
+
+mod agent;
+mod api;
+mod lighthouse;
+mod state;
+
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+use orbitae_core::Role;
+
+#[derive(Parser)]
+#[command(version, about = "orbitae mesh agent")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// CA management.
+    Ca {
+        #[command(subcommand)]
+        cmd: CaCmd,
+    },
+    /// Run the lighthouse enrolment API.
+    Lighthouse(lighthouse::Args),
+    /// Enrol this node with a lighthouse (first boot).
+    Enroll {
+        /// Lighthouse URL, e.g. https://alloc.nebulis.dev (a load balancer is fine).
+        #[arg(long, env = "ORBITAE_LIGHTHOUSE")]
+        lighthouse: String,
+        /// One-time join token.
+        #[arg(long, env = "ORBITAE_JOIN_TOKEN")]
+        token: String,
+        /// Node name (DNS label). Defaults to the hostname.
+        #[arg(long)]
+        name: Option<String>,
+        /// Roles to request; must be allowed by the token.
+        #[arg(long, value_delimiter = ',', default_value = "worker")]
+        roles: Vec<Role>,
+        #[arg(long, default_value = "/var/lib/orbitae")]
+        state_dir: PathBuf,
+    },
+    /// Run the node agent.
+    Agent(agent::Args),
+}
+
+#[derive(Subcommand)]
+enum CaCmd {
+    /// Create a self-signed development CA (production: intermediate under an offline root).
+    Init {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value = "orbitae CA")]
+        name: String,
+    },
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+
+    match Cli::parse().cmd {
+        Cmd::Ca {
+            cmd: CaCmd::Init { out, name },
+        } => {
+            let ca = orbitae_core::Authority::generate(&name, "unused")?;
+            std::fs::create_dir_all(&out)?;
+            state::write_private(&out.join("ca.key"), ca.key_pem().as_bytes())?;
+            std::fs::write(out.join("ca.pem"), ca.cert_pem())?;
+            println!("CA written to {}", out.display());
+            Ok(())
+        }
+        Cmd::Lighthouse(args) => lighthouse::run(args).await,
+        Cmd::Enroll {
+            lighthouse,
+            token,
+            name,
+            roles,
+            state_dir,
+        } => {
+            let name = match name {
+                Some(n) => n,
+                None => hostname()?,
+            };
+            let cert = state::enroll(&lighthouse, &token, &name, &roles, &state_dir).await?;
+            println!(
+                "enrolled {} as {} (roles: {})",
+                cert.name,
+                cert.mesh_ip,
+                Role::join(&cert.roles)
+            );
+            Ok(())
+        }
+        Cmd::Agent(args) => agent::run(args).await,
+    }
+}
+
+fn hostname() -> anyhow::Result<String> {
+    let raw = std::fs::read_to_string("/etc/hostname")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .map_err(|_| anyhow::anyhow!("cannot determine hostname; pass --name"))?;
+    Ok(raw.trim().to_owned())
+}
