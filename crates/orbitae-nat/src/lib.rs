@@ -19,7 +19,9 @@
 //! proves the direct path does the /32 move over.
 //!
 //! **Relaying is routed** through a lighthouse's `wg0` (it decrypts and
-//! re-encrypts). A UDP-forwarding relay that keeps end-to-end encryption is a
+//! re-encrypts). A lighthouse runs its table in [`PathTable::hub`] mode: every
+//! node is a peer with its /32 and no endpoint opinion (nodes dial in and keep
+//! the NAT mapping alive), so it can forward between any two nodes. A UDP-forwarding relay that keeps end-to-end encryption is a
 //! later option; see the README.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -89,6 +91,8 @@ pub struct PathTable {
     mesh: Ipv4Net,
     states: BTreeMap<PublicKey, PathState>,
     relay: Option<PublicKey>,
+    /// Lighthouse: hold a direct /32 to every node, never use a relay.
+    hub: bool,
 }
 
 impl PathTable {
@@ -99,7 +103,20 @@ impl PathTable {
             mesh,
             states: BTreeMap::new(),
             relay: None,
+            hub: false,
         }
+    }
+
+    /// Table for a lighthouse (relay). The kernel must forward `wg0`→`wg0`.
+    pub fn hub(cfg: Config, me: PublicKey, mesh: Ipv4Net) -> Self {
+        Self {
+            hub: true,
+            ..Self::new(cfg, me, mesh)
+        }
+    }
+
+    pub fn is_hub(&self) -> bool {
+        self.hub
     }
 
     pub fn state(&self, key: &PublicKey) -> Option<&PathState> {
@@ -132,6 +149,9 @@ impl PathTable {
         stats: &BTreeMap<PublicKey, PeerStats>,
     ) -> Vec<Peer> {
         let remotes: Vec<&Remote> = remotes.iter().filter(|r| r.public_key != self.me).collect();
+        if self.hub {
+            return self.desired_hub(&remotes);
+        }
         self.pick_relay(&remotes, stats);
 
         let known: BTreeSet<PublicKey> = remotes.iter().map(|r| r.public_key).collect();
@@ -237,6 +257,33 @@ impl PathTable {
                 }
             }
         }
+    }
+
+    fn desired_hub(&self, remotes: &[&Remote]) -> Vec<Peer> {
+        let host = |ip: Ipv4Addr| IpNet::V4(Ipv4Net::new(ip, 32).expect("/32"));
+        remotes
+            .iter()
+            .map(|r| {
+                if r.is_lighthouse {
+                    // Lighthouses have public endpoints: dial each other.
+                    Peer {
+                        public_key: r.public_key,
+                        endpoint: r.endpoints.first().copied(),
+                        allowed_ips: BTreeSet::from([host(r.mesh_ip)]),
+                        keepalive: Some(self.cfg.keepalive_secs),
+                    }
+                } else {
+                    // Nodes dial us (they may be behind NAT); the kernel learns
+                    // and follows their endpoint from authenticated handshakes.
+                    Peer {
+                        public_key: r.public_key,
+                        endpoint: None,
+                        allowed_ips: BTreeSet::from([host(r.mesh_ip)]),
+                        keepalive: None,
+                    }
+                }
+            })
+            .collect()
     }
 
     fn desired(&self, remotes: &[&Remote]) -> Vec<Peer> {
@@ -460,5 +507,20 @@ mod tests {
                 .allowed_ips
                 .contains(&"10.100.0.0/16".parse().unwrap())
         );
+    }
+
+    #[test]
+    fn hub_peers_every_node_on_its_host_route() {
+        let mut t = PathTable::hub(Config::default(), LH1, "10.100.0.0/16".parse().unwrap());
+        let peers = t.tick(0, &remotes(&["198.51.100.9:40000"]), &stats(&[]));
+        assert_eq!(peers.len(), 2, "never ourselves");
+        let home = peer(&peers, HOME);
+        assert_eq!(home.allowed_ips, BTreeSet::from([home_ip()]));
+        assert_eq!(home.endpoint, None, "nodes dial in; the kernel roams");
+        let lh2 = peer(&peers, LH2);
+        assert_eq!(lh2.allowed_ips.len(), 1, "no mesh catch-all on a hub");
+        assert!(lh2.endpoint.is_some());
+        assert_eq!(t.relay(), None);
+        orbitae_wg::plan(&[], &peers).expect("never the same prefix on two peers");
     }
 }

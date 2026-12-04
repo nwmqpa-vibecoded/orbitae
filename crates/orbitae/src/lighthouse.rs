@@ -100,6 +100,9 @@ impl App {
         let (_, ann) = rec.verify(self.ca.cert_pem(), now)?;
         let mut reg = self.registry.lock().unwrap();
         let outcome = reg.records.merge(rec, self.ca.cert_pem(), now)?;
+        // A loopback/unspecified source (e.g. the lighthouse's own agent on the
+        // same host) says nothing about how others can reach the node.
+        let observed = observed.filter(|ip| !ip.is_loopback() && !ip.is_unspecified());
         if let (Outcome::Inserted | Outcome::Replaced, Some(ip)) = (&outcome, observed) {
             reg.observed.insert(ann.node, ip);
         }

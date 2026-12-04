@@ -36,7 +36,7 @@ direnv allow        # or: devenv shell
 devenv up           # local single-member etcd
 check-all           # fmt + clippy + tests
 cargo test -p orbitae-alloc --features etcd   # with ORBITAE_ETCD set (devenv sets it)
-vm-test             # Kiri VM: kernel WireGuard test + two-site mesh (netns) ping test
+vm-test             # Kiri VM: kernel WireGuard test + three-site mesh (netns): direct, relayed, isolation
 ```
 
 ## Roadmap / TODO
@@ -44,14 +44,18 @@ vm-test             # Kiri VM: kernel WireGuard test + two-site mesh (netns) pin
 1. ~~Signed records + cert issuance~~
 2. ~~Allocator on etcd, idempotency, fault-injection tests~~ (turmoil simulation still pending)
 3. ~~wg0 via netlink~~
-4. Hole punching + routed relay:
-   - Done: the path state machine; announce/fetch through lighthouses (`/v1/announce`, `/v1/peers`, `--gossip` between lighthouses).
+4. ~~Hole punching + routed relay~~
+   - Path state machine; announce/fetch through lighthouses (`/v1/announce`, `/v1/peers`, `--gossip` between lighthouses).
      Agents verify every record locally.
-     Candidate endpoints are the lighthouse-observed IP + `wg_port`, then the advertised addresses.
-   - Missing: WireGuard-observed endpoints (the real NAT port, for NATs that rewrite ports); relay-side forwarding/nftables.
+   - Lighthouse-role agents run as relays (hub mode).
+     Every node is peered on its /32, and the kernel forwards `wg0`→`wg0`.
+     An nftables table (`inet orbitae_relay`) confines forwarding to the mesh and is removed on stop.
+   - Missing: WireGuard-observed endpoints (the real NAT port, for NATs that rewrite ports).
 5. Later: openraft store, UDP-forwarding relay.
 
 Also open:
+- relay next to other firewalls: a `drop` forward policy elsewhere (Docker, `FORWARD DROP`) still applies;
+  a lighthouse that is also a Kubernetes node must allow `wg0` <-> pod network (`--relay-allow`)
 - TLS + rate limiting on the lighthouse
 - full chain verification (rustls-webpki)
 - a real IANA PEN to replace `1.3.6.1.4.1.99999`

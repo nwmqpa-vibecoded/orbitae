@@ -35,7 +35,9 @@ async fn allocator(test: &str) -> Option<Allocator<EtcdStore>> {
 
 #[tokio::test]
 async fn etcd_idempotent_and_single_use() {
-    let Some(a) = allocator("single-use").await else { return };
+    let Some(a) = allocator("single-use").await else {
+        return;
+    };
     a.store()
         .add_token(TokenHash::of("t1"), vec![Role::Worker])
         .await
@@ -66,7 +68,9 @@ async fn etcd_idempotent_and_single_use() {
 
 #[tokio::test]
 async fn etcd_concurrent_joins_never_share_an_ip() {
-    let Some(a) = allocator("concurrent").await else { return };
+    let Some(a) = allocator("concurrent").await else {
+        return;
+    };
     let a = Arc::new(a);
     for i in 0..40u8 {
         a.store()

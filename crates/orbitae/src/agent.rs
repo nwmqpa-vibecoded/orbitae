@@ -69,7 +69,58 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         kernel_backend(&args, &keys, &cert)?
     };
 
-    let mut paths = PathTable::new(Config::default(), keys.wg_public(), args.mesh);
+    // Lighthouses relay for nodes that can't reach each other directly.
+    let is_relay = cert.has_role(Role::Lighthouse);
+    let mut paths = if is_relay {
+        PathTable::hub(Config::default(), keys.wg_public(), args.mesh)
+    } else {
+        PathTable::new(Config::default(), keys.wg_public(), args.mesh)
+    };
+    #[cfg(target_os = "linux")]
+    if is_relay && !args.dry_run {
+        crate::relay::enable(&args.interface)?;
+    }
+    let result = control_loop(
+        &args,
+        &state,
+        &keys,
+        &cert,
+        &ca_pem,
+        &mut *backend,
+        &mut paths,
+    )
+    .await;
+    #[cfg(target_os = "linux")]
+    if is_relay && !args.dry_run {
+        crate::relay::disable();
+    }
+    result
+}
+
+/// Resolves on Ctrl-C or SIGTERM (systemd stop).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+async fn control_loop(
+    args: &Args,
+    state: &NodeState,
+    keys: &NodeKeys,
+    cert: &NodeCert,
+    ca_pem: &str,
+    backend: &mut (dyn Backend + Send),
+    paths: &mut PathTable,
+) -> anyhow::Result<()> {
     let mut registry = Registry::new();
     let mut observed: HashMap<String, IpAddr> = HashMap::new();
     let mut next_announce = 0i64;
@@ -80,22 +131,24 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         tracing::warn!("no --lighthouse given: this node will not find any peers");
     }
     let mut ticker = tokio::time::interval(Duration::from_secs(args.tick_secs));
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
     loop {
         tokio::select! {
             _ = ticker.tick() => {}
-            _ = tokio::signal::ctrl_c() => {
+            _ = &mut shutdown => {
                 tracing::info!("shutting down");
                 return Ok(());
             }
         }
         let unix = time::OffsetDateTime::now_utc().unix_timestamp();
         if unix >= next_announce {
-            let rec = sign_announcement(&state, &keys, &cert, &args, unix)?;
+            let rec = sign_announcement(state, keys, cert, args, unix)?;
             announce(&client, &args.lighthouses, &rec).await;
             next_announce = unix + i64::from(args.announce_ttl / 3).max(1);
         }
         for base in &args.lighthouses {
-            fetch(&client, base, &ca_pem, unix, &mut registry, &mut observed).await;
+            fetch(&client, base, ca_pem, unix, &mut registry, &mut observed).await;
         }
         registry.expire(unix);
         observed.retain(|node, _| registry.get(node).is_some());
