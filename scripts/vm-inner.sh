@@ -101,22 +101,25 @@ uplink orbL 4
 sudo -n ip netns exec orbL "$BIN" lighthouse --listen 0.0.0.0:18443 \
   --ca-cert "$WORK/ca/ca.pem" --ca-key "$WORK/ca/ca.key" \
   --dev-token token-l=lighthouse --dev-token token-a=worker \
-  --dev-token token-b=worker --dev-token token-c=worker \
+  --dev-token token-b=worker --dev-token token-c=worker --cert-validity-secs 40 \
   < /dev/null > "$WORK/lighthouse.log" 2>&1 &
 LH=$!
 for _ in $(seq 1 30); do curl -fs http://10.77.4.2:18443/readyz >/dev/null && break; sleep 0.2; done
 
+T0=$(date +%s)   # certificates below live 40s (+5 min backdating for clock skew)
 E="$BIN enroll --lighthouse http://10.77.4.2:18443"
 $E --token token-l --name lh-1 --roles lighthouse --state-dir "$WORK/l"   # 10.100.0.1
 $E --token token-a --name site-a --state-dir "$WORK/a"                    # 10.100.0.2
 $E --token token-a --name site-a --state-dir "$WORK/a"                    # idempotent: same IP
 $E --token token-b --name site-b --state-dir "$WORK/b"                    # 10.100.0.3
 $E --token token-c --name site-c --state-dir "$WORK/c"                    # 10.100.0.4
+# Manual renewal (no token): same IP, new certificate.
+"$BIN" renew --lighthouse http://10.77.4.2:18443 --state-dir "$WORK/a"
 
 agent() { # ns state port lighthouse-url [extra args]
   local ns=$1 st=$2 port=$3 url=$4; shift 4
-  sudo -n ip netns exec "$ns" timeout 45 "$BIN" agent --state-dir "$WORK/$st" --interface orb0 \
-    --listen-port "$port" --tick-secs 1 --lighthouse "$url" "$@" < /dev/null > "$WORK/agent-$st.log" 2>&1 &
+  sudo -n ip netns exec "$ns" timeout 75 "$BIN" agent --state-dir "$WORK/$st" --interface orb0 \
+    --listen-port "$port" --tick-secs 1 --lighthouse "$url" --renew-before-secs 30 "$@" < /dev/null > "$WORK/agent-$st.log" 2>&1 &
 }
 agent orbL  l 51897 http://127.0.0.1:18443 --advertise 10.77.4.2:51897; L=$!
 agent siteA a 51898 http://10.77.4.2:18443; A=$!
@@ -191,6 +194,22 @@ sudo -n ip netns exec siteA ip route del 10.77.3.2/32 dev orb0 2>/dev/null || tr
 sleep 2
 sudo -n ip netns exec siteA wg show orb0 allowed-ips | grep -q 10.77.3.2 && fail "agent did not revert tampered allowed-ips"
 echo "==> site-a agent reverted the tampered peer"
+
+echo "==> renewal: certificates live 40s and agents renew 30s before expiry"
+until [ "$(date +%s)" -ge $((T0 + 55)) ]; do sleep 1; done
+for st in l a b c; do
+  n=$(grep -c "certificate renewed" "$WORK/agent-$st.log" || true)
+  [ "$n" -ge 2 ] || fail "agent $st renewed only $n time(s)"
+  printf '%s ' "$st:$n"
+done
+echo "renewals"
+# Every certificate issued at enrolment expired >10s ago; the mesh runs on
+# renewed ones: direct A<->B, relayed A<->C.
+sudo -n ip netns exec siteA ping -c2 -W1 10.100.0.3 >/dev/null || fail "A<->B broken after certificates rolled over"
+sudo -n ip netns exec siteA ping -c2 -W1 10.100.0.4 >/dev/null || fail "A<->C broken after certificates rolled over"
+[ "$(handshake "$B_KEY")" != "0" ] || fail "A<->B no longer direct"
+grep -q "dropping invalid" "$WORK"/agent-*.log && fail "agents saw invalid records/observations during rollover"
+echo "==> mesh still up on renewed certificates (direct and relayed), no invalid records seen"
 
 wait "$A" "$B" "$C" "$L" || true
 if sudo -n ip netns exec orbL nft list table inet orbitae_relay >/dev/null 2>&1; then

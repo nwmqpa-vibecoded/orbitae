@@ -1,6 +1,8 @@
 //! Node agent: bring `wg0` up from the certificate, then converge peers.
 //!
 //! Each tick:
+//! 0. once a third of the certificate's lifetime remains, renew it with any
+//!    lighthouse (same identity, same IP), then re-announce at once;
 //! 1. (every `ttl/3`) sign an announcement and POST it to every lighthouse;
 //! 2. pull `/v1/peers` from every lighthouse and merge into a **local**
 //!    registry, verifying each record against our CA (lighthouses are relays,
@@ -66,6 +68,9 @@ pub struct Args {
     /// Announcement lifetime; re-announced every third of it.
     #[arg(long, default_value_t = 300)]
     announce_ttl: u32,
+    /// Renew this many seconds before expiry (default: a third of the lifetime).
+    #[arg(long)]
+    renew_before_secs: Option<i64>,
 }
 
 pub async fn run(args: Args) -> anyhow::Result<()> {
@@ -96,7 +101,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         &args,
         &state,
         &keys,
-        &cert,
+        cert,
         &ca_pem,
         &mut *backend,
         &mut paths,
@@ -128,7 +133,7 @@ async fn control_loop(
     args: &Args,
     state: &NodeState,
     keys: &NodeKeys,
-    cert: &NodeCert,
+    mut cert: NodeCert,
     ca_pem: &str,
     backend: &mut (dyn Backend + Send),
     paths: &mut PathTable,
@@ -139,6 +144,8 @@ async fn control_loop(
     let mut published: BTreeMap<PublicKey, SocketAddr> = BTreeMap::new();
     let mut next_publish = 0i64;
     let mut next_announce = 0i64;
+    let mut next_renew = 0i64;
+    let mut renew_failures = 0u32;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
         .build()?;
@@ -157,8 +164,41 @@ async fn control_loop(
             }
         }
         let unix = time::OffsetDateTime::now_utc().unix_timestamp();
+        if unix >= cert.renew_at(args.renew_before_secs) && unix >= next_renew {
+            match crate::state::renew(&args.lighthouses, &state.dir).await {
+                Ok(new) => {
+                    tracing::info!(
+                        valid_for_secs = new.not_after_unix - unix,
+                        "certificate renewed"
+                    );
+                    if new.roles != cert.roles {
+                        tracing::warn!(
+                            old = ?cert.roles, new = ?new.roles,
+                            "roles changed on renewal; restart the agent to apply"
+                        );
+                    }
+                    cert = new;
+                    renew_failures = 0;
+                    // Peers should see the new certificate now: re-announce,
+                    // and re-sign observations (hubs).
+                    next_announce = 0;
+                    next_publish = 0;
+                }
+                Err(e) => {
+                    let wait = (30i64 << renew_failures.min(5)).min(600);
+                    renew_failures += 1;
+                    next_renew = unix + wait;
+                    let left = cert.not_after_unix - unix;
+                    if left > 0 {
+                        tracing::warn!(error = %e, expires_in_secs = left, retry_in_secs = wait, "certificate renewal failed");
+                    } else {
+                        tracing::error!(error = %e, "certificate EXPIRED: peers will drop this node; re-enrol");
+                    }
+                }
+            }
+        }
         if unix >= next_announce {
-            let rec = sign_announcement(state, keys, cert, args, unix)?;
+            let rec = sign_announcement(state, keys, &cert, args, unix)?;
             announce(&client, &args.lighthouses, &rec).await;
             next_announce = unix + i64::from(args.announce_ttl / 3).max(1);
         }
@@ -189,7 +229,7 @@ async fn control_loop(
             if now_seen != published || unix >= next_publish {
                 let recs = now_seen
                     .iter()
-                    .map(|(k, ep)| sign_observation(keys, cert, *k, *ep, unix))
+                    .map(|(k, ep)| sign_observation(keys, &cert, *k, *ep, unix))
                     .collect::<anyhow::Result<Vec<_>>>()?;
                 publish(&client, &args.lighthouses, &recs).await;
                 published = now_seen;

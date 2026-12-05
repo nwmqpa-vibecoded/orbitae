@@ -1,7 +1,11 @@
 //! Lighthouse enrolment API.
 //!
 //! `POST /v1/enroll`: verify CSR → allocate (majority-committed, idempotent) →
-//! issue certificate. `GET /readyz`: 200 only if the store can commit, so a
+//! issue certificate. `POST /v1/renew`: current certificate + CSR from the same
+//! identity → the allocation is looked up (majority read) → fresh certificate
+//! with the same IP and the *stored* roles. An identity whose allocation is
+//! deleted can't renew: that's the revocation hook (certificates stay short).
+//! An expired certificate can't renew either: re-enrol with a join token. `GET /readyz`: 200 only if the store can commit, so a
 //! load balancer keeps minority lighthouses out of rotation.
 //!
 //! `POST /v1/announce` / `GET /v1/peers`: the soft-state registry of signed
@@ -26,17 +30,17 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ipnet::Ipv4Net;
-use orbitae_alloc::{AllocError, AllocStore, Allocator, TokenHash};
+use orbitae_alloc::{AllocError, AllocStore, Allocator, StoreError, TokenHash};
 use orbitae_core::registry::Outcome;
 use orbitae_core::{
-    Authority, CsrInfo, IssueRequest, ObservationSet, Registry, Role, SignedAnnouncement,
+    Authority, CsrInfo, IssueRequest, NodeCert, ObservationSet, Registry, Role, SignedAnnouncement,
     SignedObservation,
 };
 
 use crate::api::{
     AnnounceRequest, AnnounceResponse, EnrollRequest, EnrollResponse, ErrorBody,
-    ObservationsRequest, PeerRecord, PeersResponse, decode_observation, decode_record,
-    encode_observation, encode_record,
+    ObservationsRequest, PeerRecord, PeersResponse, RenewRequest, decode_observation,
+    decode_record, encode_observation, encode_record,
 };
 
 #[derive(clap::Args)]
@@ -54,6 +58,9 @@ pub struct Args {
     /// Certificate lifetime in days (short lifetimes stand in for revocation).
     #[arg(long, default_value_t = 30)]
     cert_days: i64,
+    /// Testing only: certificate lifetime in seconds (overrides --cert-days).
+    #[arg(long, hide = true)]
+    cert_validity_secs: Option<i64>,
     /// `mem` (development, not durable) or `etcd` (needs the `etcd` feature).
     #[arg(long, default_value = "mem")]
     store: String,
@@ -72,7 +79,7 @@ pub struct Args {
 pub struct App {
     pub allocator: Allocator<Arc<dyn AllocStore>>,
     pub ca: Authority,
-    pub cert_days: i64,
+    pub cert_validity: time::Duration,
     pub registry: Mutex<RegistryState>,
 }
 
@@ -86,11 +93,15 @@ pub struct RegistryState {
 }
 
 impl App {
-    pub fn new(allocator: Allocator<Arc<dyn AllocStore>>, ca: Authority, cert_days: i64) -> Self {
+    pub fn new(
+        allocator: Allocator<Arc<dyn AllocStore>>,
+        ca: Authority,
+        cert_validity: time::Duration,
+    ) -> Self {
         Self {
             allocator,
             ca,
-            cert_days,
+            cert_validity,
             registry: Mutex::default(),
         }
     }
@@ -150,6 +161,7 @@ impl App {
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/v1/enroll", post(enroll))
+        .route("/v1/renew", post(renew))
         .route("/v1/announce", post(announce))
         .route("/v1/peers", get(peers))
         .route("/v1/observations", post(observations))
@@ -191,7 +203,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     let app = Arc::new(App::new(
         Allocator::new(store, args.pool),
         ca,
-        args.cert_days,
+        args.cert_validity_secs
+            .map(time::Duration::seconds)
+            .unwrap_or(time::Duration::days(args.cert_days)),
     ));
     if !args.gossip.is_empty() {
         tokio::spawn(gossip(
@@ -278,15 +292,7 @@ async fn enroll(State(app): State<Arc<App>>, Json(req): Json<EnrollRequest>) -> 
         .await
     {
         Ok(g) => g,
-        Err(AllocError::Unavailable) => {
-            let mut resp = error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "not in the majority; retry",
-            );
-            resp.headers_mut()
-                .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
-            return resp;
-        }
+        Err(AllocError::Unavailable) => return unavailable(),
         Err(e @ (AllocError::Forbidden | AllocError::RolesNotAllowed)) => {
             return error(StatusCode::FORBIDDEN, e.to_string());
         }
@@ -303,7 +309,7 @@ async fn enroll(State(app): State<Arc<App>>, Json(req): Json<EnrollRequest>) -> 
         name: csr.name.clone(),
         mesh_ip: grant.ip,
         roles: grant.roles,
-        validity: time::Duration::days(app.cert_days),
+        validity: app.cert_validity,
     });
     match issued {
         Ok(cert_pem) => {
@@ -361,6 +367,88 @@ async fn peers(State(app): State<Arc<App>>) -> Json<PeersResponse> {
     Json(app.snapshot())
 }
 
+fn unavailable() -> Response {
+    let mut resp = error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "not in the majority; retry",
+    );
+    resp.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
+    resp
+}
+
+async fn renew(State(app): State<Arc<App>>, Json(req): Json<RenewRequest>) -> Response {
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let current = match NodeCert::verify_pem(&req.cert_pem, app.ca.cert_pem(), now) {
+        Ok(c) => c,
+        Err(e) => {
+            return error(
+                StatusCode::FORBIDDEN,
+                format!("current certificate not accepted ({e}): re-enrol with a join token"),
+            );
+        }
+    };
+    let csr = match CsrInfo::verify_pem(&req.csr_pem) {
+        Ok(c) => c,
+        Err(e) => return error(StatusCode::BAD_REQUEST, format!("invalid CSR: {e}")),
+    };
+    // The CSR signature proves the caller holds the certificate's identity key
+    // (a certificate alone is public). The WireGuard key may rotate: the new
+    // certificate binds whatever key this CSR carries.
+    if csr.identity_key != current.identity_key {
+        return error(
+            StatusCode::FORBIDDEN,
+            "CSR is not from the certificate's identity",
+        );
+    }
+    if csr.name != current.name {
+        return error(StatusCode::FORBIDDEN, "renewal cannot change the node name");
+    }
+
+    let grant = match app.allocator.store().lookup(csr.identity_id()).await {
+        Ok(Some(g)) => g,
+        Ok(None) => {
+            return error(
+                StatusCode::FORBIDDEN,
+                "no allocation for this identity (revoked)",
+            );
+        }
+        Err(StoreError::NoQuorum | StoreError::Ambiguous) => return unavailable(),
+        Err(e) => {
+            tracing::error!(error = %e, "allocation lookup failed");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+        }
+    };
+    if grant.ip != current.mesh_ip {
+        return error(
+            StatusCode::CONFLICT,
+            "certificate IP differs from the allocation",
+        );
+    }
+
+    match app.ca.issue(&IssueRequest {
+        csr_pem: req.csr_pem,
+        name: csr.name.clone(),
+        mesh_ip: grant.ip,
+        roles: grant.roles,
+        validity: app.cert_validity,
+    }) {
+        Ok(cert_pem) => {
+            tracing::info!(node = %csr.name, ip = %grant.ip, "renewed");
+            Json(EnrollResponse {
+                mesh_ip: grant.ip,
+                cert_pem,
+                ca_pem: app.ca.cert_pem().to_owned(),
+            })
+            .into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "issuing failed");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        }
+    }
+}
+
 async fn readyz(State(app): State<Arc<App>>) -> StatusCode {
     if app.allocator.store().ready().await {
         StatusCode::OK
@@ -376,7 +464,7 @@ mod tests {
     use axum::http::Request;
     use http_body_util::BodyExt;
     use orbitae_alloc::mem::MemStore;
-    use orbitae_core::{NodeCert, NodeKeys};
+    use orbitae_core::NodeKeys;
     use tower::ServiceExt;
 
     async fn app() -> (Arc<App>, Arc<MemStore>) {
@@ -388,7 +476,7 @@ mod tests {
         let app = Arc::new(App::new(
             Allocator::new(store, "10.100.0.0/16".parse().unwrap()),
             Authority::generate("test CA", "mesh").unwrap(),
-            30,
+            time::Duration::days(30),
         ));
         (app, mem)
     }
@@ -699,6 +787,129 @@ mod tests {
                 "192.168.1.10:51830".parse().unwrap(), // announced
             ]
         );
+    }
+
+    async fn post_renew(app: &Arc<App>, cert: &NodeCert, keys: &NodeKeys) -> (StatusCode, Vec<u8>) {
+        let pem = pem_of(cert);
+        let body = RenewRequest {
+            cert_pem: pem,
+            csr_pem: keys.csr_pem(&cert.name).unwrap(),
+        };
+        let req = Request::post("/v1/renew")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let resp = router(app.clone()).oneshot(req).await.unwrap();
+        let status = resp.status();
+        (
+            status,
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+    }
+
+    fn pem_of(cert: &NodeCert) -> String {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&cert.der);
+        let lines: Vec<&str> = b64
+            .as_bytes()
+            .chunks(64)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect();
+        format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            lines.join("\n")
+        )
+    }
+
+    #[tokio::test]
+    async fn renew_keeps_ip_and_identity() {
+        let (app, _) = app().await;
+        let (keys, cert) = enrolled(&app, "home-1", "t-home", vec![Role::Worker]).await;
+        std::thread::sleep(std::time::Duration::from_millis(1100)); // so not_after moves
+        let (status, body) = post_renew(&app, &cert, &keys).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let resp: EnrollResponse = serde_json::from_slice(&body).unwrap();
+        let new = NodeCert::verify_pem(&resp.cert_pem, &resp.ca_pem, now()).unwrap();
+        assert_eq!(new.mesh_ip, cert.mesh_ip);
+        assert_eq!(new.identity_key, cert.identity_key);
+        assert_eq!(new.roles, cert.roles);
+        assert!(new.not_after_unix > cert.not_after_unix);
+    }
+
+    #[tokio::test]
+    async fn renew_needs_the_identity_key_not_just_the_certificate() {
+        let (app, _) = app().await;
+        let (_, cert) = enrolled(&app, "home-1", "t-home", vec![Role::Worker]).await;
+        // Someone who copied the (public) certificate, with their own key.
+        let thief = NodeKeys::generate();
+        assert_eq!(
+            post_renew(&app, &cert, &thief).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn renew_refuses_unallocated_identities_and_minority() {
+        let (app, mem) = app().await;
+        // Validly signed by the CA, but no allocation exists (e.g. revoked by
+        // deleting it from the store): no renewal.
+        let keys = NodeKeys::generate();
+        let pem = app
+            .ca
+            .issue(&IssueRequest {
+                csr_pem: keys.csr_pem("ghost").unwrap(),
+                name: "ghost".into(),
+                mesh_ip: "10.100.9.9".parse().unwrap(),
+                roles: vec![Role::Worker],
+                validity: time::Duration::days(1),
+            })
+            .unwrap();
+        let ghost = NodeCert::verify_pem(&pem, app.ca.cert_pem(), now()).unwrap();
+        assert_eq!(
+            post_renew(&app, &ghost, &keys).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        let (k, c) = enrolled(&app, "home-1", "t-home", vec![Role::Worker]).await;
+        mem.set_quorum(false);
+        assert_eq!(
+            post_renew(&app, &c, &k).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_certificates_must_re_enrol() {
+        let (app, _) = app().await;
+        let keys = NodeKeys::generate();
+        let pem = app
+            .ca
+            .issue(&IssueRequest {
+                csr_pem: keys.csr_pem("old").unwrap(),
+                name: "old".into(),
+                mesh_ip: "10.100.9.8".parse().unwrap(),
+                roles: vec![Role::Worker],
+                // Backdated 5 min by the issuer, so this is already expired.
+                validity: time::Duration::minutes(-1),
+            })
+            .unwrap();
+        let body = RenewRequest {
+            cert_pem: pem,
+            csr_pem: keys.csr_pem("old").unwrap(),
+        };
+        let req = Request::post("/v1/renew")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let resp = router(app.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let msg = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&msg).contains("re-enrol"));
     }
 
     #[test]

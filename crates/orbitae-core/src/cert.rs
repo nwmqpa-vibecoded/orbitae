@@ -64,6 +64,8 @@ pub struct NodeCert {
     pub identity_key: VerifyingKey,
     pub wg_pubkey: [u8; 32],
     pub roles: Vec<Role>,
+    /// Includes the issuer's clock-skew backdating.
+    pub not_before_unix: i64,
     pub not_after_unix: i64,
     /// DER of the certificate, so it can be shipped alongside signed records.
     pub der: Vec<u8>,
@@ -72,6 +74,13 @@ pub struct NodeCert {
 impl NodeCert {
     pub fn has_role(&self, role: Role) -> bool {
         self.roles.contains(&role)
+    }
+
+    /// When to renew: once a third of the lifetime remains, or `renew_before`
+    /// seconds before expiry if given.
+    pub fn renew_at(&self, renew_before: Option<i64>) -> i64 {
+        let lifetime = self.not_after_unix - self.not_before_unix;
+        self.not_after_unix - renew_before.unwrap_or(lifetime / 3)
     }
 
     /// Verify `cert_pem` against `ca_pem` at time `now_unix` and extract its claims.
@@ -156,6 +165,7 @@ impl NodeCert {
             identity_key,
             wg_pubkey,
             roles,
+            not_before_unix: cert.validity().not_before.timestamp(),
             not_after_unix: cert.validity().not_after.timestamp(),
             der: cert_der.to_vec(),
         })

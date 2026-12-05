@@ -98,32 +98,35 @@ fn signing_input(payload: &[u8]) -> Vec<u8> {
 /// lighthouses (to serve) and nodes (to pick punching candidates).
 #[derive(Debug, Default, Clone)]
 pub struct ObservationSet {
-    entries: std::collections::HashMap<(String, [u8; 32]), (Observation, SignedObservation)>,
+    /// Value: observation, its signed form, and when the signer's certificate
+    /// expires (an observation is no better than the certificate behind it).
+    entries: std::collections::HashMap<(String, [u8; 32]), (Observation, SignedObservation, i64)>,
 }
 
 impl ObservationSet {
     /// Verify and keep if newer and unexpired. Returns whether it was stored.
     pub fn merge(&mut self, rec: SignedObservation, ca_pem: &str, now_unix: i64) -> Result<bool> {
-        let (_, obs) = rec.verify(ca_pem, now_unix)?;
+        let (cert, obs) = rec.verify(ca_pem, now_unix)?;
         if obs.expires_at() <= now_unix {
             return Ok(false);
         }
         let key = (obs.observer.clone(), obs.subject);
-        if let Some((cur, _)) = self.entries.get(&key)
+        if let Some((cur, _, _)) = self.entries.get(&key)
             && cur.observed_at >= obs.observed_at
         {
             return Ok(false);
         }
-        self.entries.insert(key, (obs, rec));
+        self.entries.insert(key, (obs, rec, cert.not_after_unix));
         Ok(true)
     }
 
     pub fn expire(&mut self, now_unix: i64) {
-        self.entries.retain(|_, (o, _)| o.expires_at() > now_unix);
+        self.entries
+            .retain(|_, (o, _, cert_expiry)| o.expires_at() > now_unix && *cert_expiry > now_unix);
     }
 
     pub fn signed(&self) -> impl Iterator<Item = &SignedObservation> {
-        self.entries.values().map(|(_, s)| s)
+        self.entries.values().map(|(_, s, _)| s)
     }
 
     /// Endpoints seen for `subject`, newest first, without duplicates.
@@ -131,7 +134,7 @@ impl ObservationSet {
         let mut seen: Vec<&Observation> = self
             .entries
             .values()
-            .map(|(o, _)| o)
+            .map(|(o, _, _)| o)
             .filter(|o| &o.subject == subject)
             .collect();
         seen.sort_by_key(|o| std::cmp::Reverse(o.observed_at));

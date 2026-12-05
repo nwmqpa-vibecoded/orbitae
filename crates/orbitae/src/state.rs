@@ -19,7 +19,7 @@ use std::time::Duration;
 use anyhow::Context;
 use orbitae_core::{NodeCert, NodeKeys, Role};
 
-use crate::api::{EnrollRequest, EnrollResponse, ErrorBody};
+use crate::api::{EnrollRequest, EnrollResponse, ErrorBody, RenewRequest};
 
 pub fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let mut opts = std::fs::OpenOptions::new();
@@ -30,6 +30,16 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         opts.mode(0o600);
     }
     opts.open(path)?.write_all(bytes)?;
+    Ok(())
+}
+
+/// Write via a temp file + rename, so a crash never leaves a truncated file
+/// (a half-written `node.pem` would take the node off the mesh).
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::File::open(&tmp)?.sync_all()?;
+    std::fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -67,7 +77,17 @@ impl NodeState {
         let ca = std::fs::read_to_string(self.path("ca.pem")).context("no ca.pem: enrol first")?;
         let pem =
             std::fs::read_to_string(self.path("node.pem")).context("no node.pem: enrol first")?;
-        Ok((NodeCert::verify_pem(&pem, &ca, now_unix)?, ca))
+        match NodeCert::verify_pem(&pem, &ca, now_unix) {
+            Ok(cert) => Ok((cert, ca)),
+            Err(orbitae_core::Error::Expired) => anyhow::bail!(
+                "node certificate expired: re-enrol with a join token (`orbitae enroll`)"
+            ),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn cert_pem(&self) -> anyhow::Result<String> {
+        Ok(std::fs::read_to_string(self.path("node.pem"))?)
     }
 
     /// Next announcement sequence number, persisted before use so it never repeats.
@@ -118,8 +138,8 @@ pub async fn enroll(
                     cert.identity_key == keys.identity_public(),
                     "certificate is for another identity"
                 );
-                std::fs::write(state.path("ca.pem"), &resp.ca_pem)?;
-                std::fs::write(state.path("node.pem"), &resp.cert_pem)?;
+                write_atomic(&state.path("ca.pem"), resp.ca_pem.as_bytes())?;
+                write_atomic(&state.path("node.pem"), resp.cert_pem.as_bytes())?;
                 return Ok(cert);
             }
             Ok(resp) if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE => {
@@ -142,4 +162,56 @@ pub async fn enroll(
         delay = (delay * 2).min(Duration::from_secs(30));
     }
     anyhow::bail!("enrolment did not succeed after 10 attempts")
+}
+
+/// Renew the node certificate with the first lighthouse that can (any of them
+/// works; one in the minority answers 503 and we move on). Same identity, same
+/// IP; the response is verified before it replaces `node.pem`.
+pub async fn renew(lighthouses: &[String], state_dir: &Path) -> anyhow::Result<NodeCert> {
+    let state = NodeState::new(state_dir);
+    let keys = state.load_or_create_keys()?;
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let (current, ca_pem) = state.load_cert(now)?;
+    let body = RenewRequest {
+        cert_pem: state.cert_pem()?,
+        csr_pem: keys.csr_pem(&current.name)?,
+    };
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()?;
+
+    let mut last_err = anyhow::anyhow!("no lighthouse given");
+    for base in lighthouses {
+        let url = format!("{}/v1/renew", base.trim_end_matches('/'));
+        let resp = match client.post(&url).json(&body).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = anyhow::anyhow!("{base}: {e}");
+                continue;
+            }
+        };
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let msg = resp
+                .json::<ErrorBody>()
+                .await
+                .map(|e| e.error)
+                .unwrap_or_default();
+            last_err = anyhow::anyhow!("{base}: renewal refused ({status}): {msg}");
+            continue;
+        }
+        let resp: EnrollResponse = resp.json().await?;
+        // Only the CA we already trust; never a new one from the wire.
+        let cert = NodeCert::verify_pem(&resp.cert_pem, &ca_pem, now)?;
+        anyhow::ensure!(
+            cert.identity_key == keys.identity_public()
+                && cert.wg_pubkey == keys.wg_public()
+                && cert.mesh_ip == current.mesh_ip
+                && cert.name == current.name,
+            "{base}: renewed certificate does not match this node"
+        );
+        write_atomic(&state.path("node.pem"), resp.cert_pem.as_bytes())?;
+        return Ok(cert);
+    }
+    Err(last_err)
 }

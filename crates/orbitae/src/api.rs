@@ -20,6 +20,14 @@ pub struct EnrollResponse {
     pub ca_pem: String,
 }
 
+/// Renewal: the current (still valid) certificate, plus a new CSR signed by
+/// the same identity key, which proves possession. No join token needed.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RenewRequest {
+    pub cert_pem: String,
+    pub csr_pem: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ErrorBody {
     pub error: String,

@@ -237,3 +237,14 @@ mod observations {
         assert!(rec.verify(ca.cert_pem(), now()).is_err());
     }
 }
+
+#[test]
+fn renewal_is_due_with_a_third_of_the_lifetime_left() {
+    let ca = Authority::generate("CA", "mesh").unwrap();
+    let node = enrol(&ca, "n", [10, 100, 0, 9], vec![Role::Worker]);
+    let c = &node.cert;
+    let lifetime = c.not_after_unix - c.not_before_unix;
+    assert_eq!(c.renew_at(None), c.not_after_unix - lifetime / 3);
+    assert!(c.renew_at(None) > now(), "a fresh certificate is not due");
+    assert_eq!(c.renew_at(Some(60)), c.not_after_unix - 60);
+}

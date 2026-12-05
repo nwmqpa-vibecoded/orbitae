@@ -16,6 +16,10 @@ Node identity comes from certificates alone: there are no hardcoded IPs.
   - IPs are never reused.
   - In the minority it returns `503` with `Retry-After`.
 - **Announcements.** Nodes sign "where I am" records. Lighthouses relay them without being trusted: the highest `seq` wins, records expire, and no consensus is needed.
+- **Renewal.** Certificates are short-lived (30 days by default) and stand in for revocation.
+  Agents renew once a third of the lifetime remains (`POST /v1/renew`, or `orbitae renew` by hand), with no join token.
+  The CSR proves the identity key, and the stored allocation decides the IP and roles.
+  Deleting an allocation stops that node's renewals. An expired certificate needs a new enrolment.
 - **Observations.** Lighthouses sign the endpoint their WireGuard sees for each node (its real NAT mapping); only `lighthouse`-role certs may.
 - **Paths.** Each peer is punched first, then goes Direct (the kernel roams the endpoint) or Relayed (sticky relay, backoff, rotating candidate endpoints).
   The WireGuard planner never puts an identical prefix on two peers.
@@ -37,7 +41,7 @@ direnv allow        # or: devenv shell
 devenv up           # local single-member etcd
 check-all           # fmt + clippy + tests
 cargo test -p orbitae-alloc --features etcd   # with ORBITAE_ETCD set (devenv sets it)
-vm-test             # Kiri VM: kernel WireGuard test + sites behind cone/symmetric NATs: direct, relayed, isolation
+vm-test             # Kiri VM: kernel WireGuard + sites behind cone/symmetric NATs: direct, relayed, isolation, cert rollover
 ```
 
 ## Roadmap / TODO
@@ -58,6 +62,7 @@ vm-test             # Kiri VM: kernel WireGuard test + sites behind cone/symmetr
 5. Later: openraft store, UDP-forwarding relay.
 
 Also open:
+- CA rotation (nodes trust exactly one CA, pinned at enrolment); an allocation-delete (revoke) CLI
 - several lighthouses: a node behind symmetric NAT is seen at a different port by each; the punch rotates through them, but only relaying works there
 - relay next to other firewalls: a `drop` forward policy elsewhere (Docker, `FORWARD DROP`) still applies;
   a lighthouse that is also a Kubernetes node must allow `wg0` <-> pod network (`--relay-allow`)

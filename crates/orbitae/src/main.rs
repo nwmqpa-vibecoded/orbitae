@@ -4,6 +4,7 @@
 //! orbitae ca init        create a development CA
 //! orbitae lighthouse     enrolment API (allocation + certificate issuing)
 //! orbitae enroll         first-boot enrolment of a node
+//! orbitae renew          renew the node certificate now (the agent does it on its own)
 //! orbitae agent          run the node agent (wg0 + paths)
 //! ```
 
@@ -49,6 +50,20 @@ enum Cmd {
         /// Roles to request; must be allowed by the token.
         #[arg(long, value_delimiter = ',', default_value = "worker")]
         roles: Vec<Role>,
+        #[arg(long, default_value = "/var/lib/orbitae")]
+        state_dir: PathBuf,
+    },
+    /// Renew the node certificate now. The agent renews on its own; this is
+    /// for operators and scripts.
+    Renew {
+        /// Lighthouse URL(s), repeatable or comma-separated.
+        #[arg(
+            long = "lighthouse",
+            env = "ORBITAE_LIGHTHOUSE",
+            value_delimiter = ',',
+            required = true
+        )]
+        lighthouses: Vec<String>,
         #[arg(long, default_value = "/var/lib/orbitae")]
         state_dir: PathBuf,
     },
@@ -104,6 +119,19 @@ async fn main() -> anyhow::Result<()> {
                 cert.name,
                 cert.mesh_ip,
                 Role::join(&cert.roles)
+            );
+            Ok(())
+        }
+        Cmd::Renew {
+            lighthouses,
+            state_dir,
+        } => {
+            let cert = state::renew(&lighthouses, &state_dir).await?;
+            let expires = time::OffsetDateTime::from_unix_timestamp(cert.not_after_unix)?
+                .format(&time::format_description::well_known::Rfc3339)?;
+            println!(
+                "renewed {} ({}), valid until {expires}",
+                cert.name, cert.mesh_ip
             );
             Ok(())
         }
