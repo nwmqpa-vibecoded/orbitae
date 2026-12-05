@@ -30,6 +30,9 @@ Node identity comes from certificates alone: there are no hardcoded IPs.
 - **Observations.** Lighthouses sign the endpoint their WireGuard sees for each node (its real NAT mapping); only `lighthouse`-role certs may.
 - **Paths.** Each peer is punched first, then goes Direct (the kernel roams the endpoint) or Relayed (sticky relay, backoff, rotating candidate endpoints).
   The WireGuard planner never puts an identical prefix on two peers.
+- **Restarts.** A restarted agent keeps `wg0` as it finds it when the key, port, MTU and address still match, so WireGuard sessions survive upgrades.
+  It changes no peer until a lighthouse has answered.
+  (Reconfiguring `wg0` would drop every peer, cutting a NAT'd node off until its own handshake retry, about 15 s.)
 
 ## Crates
 
@@ -62,8 +65,59 @@ ORBITAE_BIN=/opt/nixhome/result-orbitae/bin/orbitae ./scripts/vm-test.sh   # e2e
 
 - `packages.{x86_64-linux,aarch64-linux,aarch64-darwin}.orbitae`: Hetzner x86 (CX/CPX/CCX) and Arm (CAX), plus macOS for development.
   The etcd store is built in; set `withEtcd = false` to drop protoc.
-- `overlays.default` adds `pkgs.orbitae`. The NixOS module comes with the Hetzner deployment.
+- `overlays.default` adds `pkgs.orbitae`; `nixosModules.default` is `services.orbitae` (`nix/module.nix`): `lighthouse`, `enroll` (first boot, oneshot) and `agent`.
 - The package source is only `Cargo.*` and `crates/`, so editing scripts or docs doesn't trigger a rebuild.
+
+## Deploy (Hetzner)
+
+Three lighthouses (`deploy/hosts.nix`), each running etcd, the lighthouse API and a hub agent.
+
+```bash
+deploy/gen-secrets.sh                 # once: deploy/secrets/ (gitignored) + deploy/wg-lh-pubkeys.json
+deploy/deploy.sh install lh-hel1      # wipes the VM, installs NixOS (nixos-anywhere, builds on the target)
+deploy/deploy.sh switch lh-hel1       # later changes: push secrets, rebuild, switch
+```
+
+- **etcd rides a static WireGuard underlay** (`wg-lh`, UDP 51821, `10.99.0.0/24`) between the lighthouses, not the orbitae mesh.
+  The mesh needs etcd to issue its certificates, so etcd can't depend on it. Ports 2379/2380 are open only on `wg-lh`.
+- **Secrets** live in `/var/lib/orbitae-secrets`, pushed over SSH and never in the Nix store.
+  The lighthouse service runs as a dynamic user and gets the keys through systemd credentials.
+  The mesh CA key sits on every lighthouse (they all issue) and in `deploy/secrets/` on the deploying machine.
+- **Lighthouses enrol themselves:** `orbitae-enroll` mints a one-time `lighthouse` token in etcd (`orbitae token add`) and enrols against `127.0.0.1`.
+  It retries until etcd has a majority. Other nodes need `services.orbitae.enroll.tokenFile`.
+- **The API uses a self-signed TLS certificate** for the three IPs. Clients pin `deploy/secrets/tls-ca.pem` (`--lighthouse-ca`).
+- **Open ports:** TCP 22, TCP 8443 (API), UDP 51830 (mesh), UDP 51821 (underlay).
+
+Join a worker (any Linux host with the binary, behind NAT or not):
+
+```bash
+ssh root@192.0.2.10 orbitae token add --etcd http://127.0.0.1:2379 --roles worker > token   # one-time
+ORBITAE_JOIN_TOKEN=$(cat token) orbitae enroll --lighthouse https://192.0.2.10:8443 \
+  --name my-node --roles worker --lighthouse-ca deploy/secrets/tls-ca.pem && rm token
+orbitae agent --lighthouse https://192.0.2.20:8443,https://192.0.2.10:8443,https://192.0.2.30:8443
+```
+
+On NixOS: `services.orbitae.enroll.tokenFile` + `services.orbitae.agent`.
+
+## Kubernetes (kubeadm over the mesh)
+
+The lighthouses are the kubeadm control plane (`services.orbitae.kubernetes`, `nix/kubernetes.nix`).
+It follows the layout of `nebulis-proxmox/nixos`: NixOS owns the packages, CRI-O, the kubelet unit and the cluster CAs, and kubeadm owns `/etc/kubernetes`.
+
+- **Shared CAs:** the cluster CAs (`deploy/secrets/k8s/`: ca, front-proxy-ca, sa) are shared secrets.
+  So any control plane can mint a one-hour admin kubeconfig, create its own bootstrap token and join, and every control plane runs the same idempotent units.
+  The seed (`seed = true` in `deploy/hosts.nix`) runs `kubeadm init` and applies flannel.
+- **Mesh addresses:** node IPs are mesh IPs, the API endpoint is `k8s-api.orbitae.internal` (the seed's mesh IP for now), and flannel runs VXLAN with `--iface=wg0`.
+- **External etcd:** the API stores its data in the lighthouses' etcd, over the underlay.
+- **Subnets:** pods use `10.244.0.0/16`. Services use `10.112.0.0/16`, because kubeadm's default `10.96.0.0/12` contains the mesh.
+- **Relay hubs:** the agents on control planes forward `wg0` ↔ the pod network (`--relay-allow 10.244.0.0/16`).
+  A pod reaching another node's mesh IP, such as an API server behind the `kubernetes` service, goes through that path.
+- **Non-NixOS workers:** `scripts/k8s-worker.sh` installs CRI-O and kubeadm from pkgs.k8s.io and joins.
+  It is tested on the Kiri machine, a privileged container behind NAT, where it uses the `vfs` storage driver.
+
+```bash
+scripts/k8s-test.sh 4   # nodes Ready on mesh IPs; pod->pod on every node pair; DNS; services; API via service; no relay drops
+```
 
 ## Roadmap / TODO
 
@@ -85,10 +139,13 @@ ORBITAE_BIN=/opt/nixhome/result-orbitae/bin/orbitae ./scripts/vm-test.sh   # e2e
 Also open:
 - CA rotation (nodes trust exactly one CA, pinned at enrolment); an allocation-delete (revoke) CLI
 - several lighthouses: a node behind symmetric NAT is seen at a different port by each; the punch rotates through them, but only relaying works there
-- relay next to other firewalls: a `drop` forward policy elsewhere (Docker, `FORWARD DROP`) still applies;
-  a lighthouse that is also a Kubernetes node must allow `wg0` <-> pod network (`--relay-allow`)
+- relay next to other firewalls: a `drop` forward policy elsewhere (Docker, `FORWARD DROP`) still applies
 - rate limiting on `/v1/enroll`
 - full chain verification (rustls-webpki)
 - a real IANA PEN to replace `1.3.6.1.4.1.99999`
 - sd-notify
-- NixOS module (lighthouse, agent, etcd) + nixosTest; deploy to Hetzner
+- nixosTest for the module (needs a KVM-capable Linux builder)
+- sops-nix (or similar) instead of pushing secrets by hand; an offline root over the mesh CA
+- a minted lighthouse token is left in etcd if enrolment fails after minting it
+- Kubernetes API endpoint: a node-local load balancer over every control plane (it is the seed's mesh IP today)
+- Kubernetes workers on NixOS (`role = "worker"` with a join-token file); only control planes self-join

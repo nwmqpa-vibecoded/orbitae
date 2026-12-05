@@ -33,6 +33,40 @@ impl KernelBackend {
         mtu: Option<u32>,
     ) -> Result<Self, BackendError> {
         let mut api = WGApi::<Kernel>::new(ifname).map_err(err)?;
+        // A restart finds wg0 already up: if it is configured as we want it,
+        // leave it alone. `configure_interface` flushes the addresses and
+        // replaces the peer list with an empty one, killing every WireGuard
+        // session; a NAT'd peer then stays cut off until its own handshake
+        // retry (~15 s), however fast we re-add it.
+        if let Ok(host) = api.read_interface_data() {
+            let differs =
+                if host.private_key.as_ref().map(Key::as_array) != Some(clamp(private_key)) {
+                    Some("private key")
+                } else if host.listen_port != listen_port {
+                    Some("listen port")
+                } else if mtu.is_some_and(|m| link_mtu(ifname) != Some(m)) {
+                    Some("MTU")
+                } else if !has_address(ifname, address) {
+                    Some("address")
+                } else {
+                    None
+                };
+            match differs {
+                None => {
+                    tracing::info!(
+                        interface = ifname,
+                        peers = host.peers.len(),
+                        "interface already configured: keeping its peers"
+                    );
+                    return Ok(Self { api });
+                }
+                Some(what) => tracing::info!(
+                    interface = ifname,
+                    differs = what,
+                    "reconfiguring the existing interface (drops its peers)"
+                ),
+            }
+        }
         // Creating an existing interface fails; that's fine on restart.
         if let Err(e) = api.create_interface() {
             tracing::debug!(error = %e, "create_interface (may already exist)");
@@ -65,6 +99,41 @@ impl KernelBackend {
             Err(err(format!("ip link del {ifname}: {status}")))
         }
     }
+}
+
+/// The kernel stores (and reports) the private key Curve25519-clamped.
+fn clamp(mut k: [u8; 32]) -> [u8; 32] {
+    k[0] &= 248;
+    k[31] &= 127;
+    k[31] |= 64;
+    k
+}
+
+fn link_mtu(ifname: &str) -> Option<u32> {
+    std::fs::read_to_string(format!("/sys/class/net/{ifname}/mtu"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Whether `ifname` holds exactly `address` (with its prefix) and is up.
+fn has_address(ifname: &str, address: IpNet) -> bool {
+    let fam = if address.addr().is_ipv4() { "-4" } else { "-6" };
+    let out = match std::process::Command::new("ip")
+        .args([fam, "-o", "addr", "show", "dev", ifname, "up"])
+        .output()
+    {
+        Ok(out) => out,
+        Err(e) => {
+            tracing::warn!(error = %e, "running ip (is iproute2 installed?)");
+            return false;
+        }
+    };
+    let want = address.to_string();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|l| l.split_whitespace().nth(3) == Some(want.as_str()))
 }
 
 fn to_wg(p: &Peer) -> WgPeer {

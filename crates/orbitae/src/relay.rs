@@ -18,13 +18,26 @@
 //! Caveats (see README):
 //! - another table with a `drop` policy on forward (Docker, iptables-nft with
 //!   `FORWARD DROP`) still applies: an accept here doesn't override it;
-//! - a lighthouse that is also a Kubernetes node must allow `wg0` ↔ pod
-//!   network forwarding. TODO: `--relay-allow` interfaces/prefixes.
+//! - a lighthouse that is also a Kubernetes node forwards between `wg0` and
+//!   its pods (a pod reaching another node's mesh IP, e.g. the API server
+//!   behind the `kubernetes` service): list the pod network with
+//!   `--relay-allow`, which accepts `wg0` traffic to and from those prefixes.
 
 pub const TABLE: &str = "orbitae_relay";
 
 /// Atomic nft script: (re)creates the table, so applying twice is harmless.
-pub fn ruleset(ifname: &str) -> String {
+pub fn ruleset(ifname: &str, allow: &[ipnet::IpNet]) -> String {
+    let mut extra = String::new();
+    for net in allow {
+        let fam = match net {
+            ipnet::IpNet::V4(_) => "ip",
+            ipnet::IpNet::V6(_) => "ip6",
+        };
+        extra.push_str(&format!(
+            "    iifname \"{ifname}\" {fam} daddr {net} accept comment \"relay-allow\"\n    \
+             oifname \"{ifname}\" {fam} saddr {net} accept comment \"relay-allow\"\n"
+        ));
+    }
     format!(
         r#"add table inet {TABLE}
 delete table inet {TABLE}
@@ -32,7 +45,7 @@ table inet {TABLE} {{
   chain forward {{
     type filter hook forward priority filter; policy accept;
     iifname "{ifname}" oifname "{ifname}" accept
-    iifname "{ifname}" counter drop comment "mesh -> elsewhere"
+{extra}    iifname "{ifname}" counter drop comment "mesh -> elsewhere"
     oifname "{ifname}" counter drop comment "elsewhere -> mesh"
   }}
   chain output {{
@@ -45,8 +58,8 @@ table inet {TABLE} {{
 }
 
 #[cfg(target_os = "linux")]
-pub fn enable(ifname: &str) -> anyhow::Result<()> {
-    nft(&ruleset(ifname))?;
+pub fn enable(ifname: &str, allow: &[ipnet::IpNet]) -> anyhow::Result<()> {
+    nft(&ruleset(ifname, allow))?;
     // After the filter is in place, never before.
     std::fs::write("/proc/sys/net/ipv4/ip_forward", "1")?;
     tracing::info!(
@@ -115,12 +128,26 @@ mod tests {
 
     #[test]
     fn ruleset_confines_forwarding_to_the_interface() {
-        let r = ruleset("wg0");
+        let r = ruleset("wg0", &[]);
         assert!(r.starts_with("add table inet orbitae_relay\ndelete table"));
         assert!(r.contains(r#"iifname "wg0" oifname "wg0" accept"#));
         assert!(r.contains(r#"iifname "wg0" counter drop"#));
         assert!(r.contains(r#"oifname "wg0" counter drop"#));
         // accept must come before the drops (first match wins).
         assert!(r.find("accept\n").unwrap() < r.find(r#"iifname "wg0" counter drop"#).unwrap());
+        assert!(!r.contains("relay-allow"));
+    }
+
+    #[test]
+    fn relay_allow_accepts_both_directions_before_the_drops() {
+        let r = ruleset("wg0", &["10.244.0.0/16".parse().unwrap()]);
+        let fwd = r
+            .find(r#"iifname "wg0" ip daddr 10.244.0.0/16 accept"#)
+            .unwrap();
+        let back = r
+            .find(r#"oifname "wg0" ip saddr 10.244.0.0/16 accept"#)
+            .unwrap();
+        let drop = r.find(r#"iifname "wg0" counter drop"#).unwrap();
+        assert!(fwd < drop && back < drop);
     }
 }

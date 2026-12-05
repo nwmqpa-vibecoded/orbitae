@@ -75,6 +75,10 @@ pub struct Args {
     /// enrolment, else public web roots).
     #[arg(long, env = "ORBITAE_LIGHTHOUSE_CA")]
     lighthouse_ca: Option<PathBuf>,
+    /// Relay hubs: also forward between the mesh and these prefixes (a
+    /// Kubernetes pod network on this node). Repeatable or comma-separated.
+    #[arg(long = "relay-allow", value_delimiter = ',')]
+    relay_allow: Vec<ipnet::IpNet>,
 }
 
 pub async fn run(args: Args) -> anyhow::Result<()> {
@@ -99,7 +103,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     };
     #[cfg(target_os = "linux")]
     if is_relay && !args.dry_run {
-        crate::relay::enable(&args.interface)?;
+        crate::relay::enable(&args.interface, &args.relay_allow)?;
     }
     let result = control_loop(
         &args,
@@ -150,6 +154,9 @@ async fn control_loop(
     let mut next_announce = 0i64;
     let mut next_renew = 0i64;
     let mut renew_failures = 0u32;
+    // Until a lighthouse has answered, our registry is empty, not "everyone
+    // left": reconciling then would remove the peers a restart kept.
+    let mut synced = false;
     let tls_ca = crate::tls::lighthouse_ca(args.lighthouse_ca.as_deref(), &state.dir)?;
     let client = crate::tls::client(tls_ca.as_deref(), Duration::from_secs(3))?;
     if args.lighthouses.is_empty() {
@@ -208,7 +215,7 @@ async fn control_loop(
             next_announce = unix + i64::from(args.announce_ttl / 3).max(1);
         }
         for base in &args.lighthouses {
-            fetch(
+            synced |= fetch(
                 &client,
                 base,
                 ca_pem,
@@ -240,6 +247,9 @@ async fn control_loop(
                 published = now_seen;
                 next_publish = unix + i64::from(OBSERVATION_TTL / 3);
             }
+        }
+        if !synced {
+            continue;
         }
         let peers: Vec<Peer> = current.into_iter().map(|(p, _)| p).collect();
 
@@ -339,7 +349,7 @@ async fn announce(client: &reqwest::Client, lighthouses: &[String], rec: &Signed
     }
 }
 
-/// Merge one lighthouse's table into our registry. Every record is verified
+/// Merge one lighthouse's table into our registry (false if it didn't answer). Every record is verified
 /// here; a lighthouse can withhold records but not forge or alter them.
 async fn fetch(
     client: &reqwest::Client,
@@ -349,7 +359,7 @@ async fn fetch(
     registry: &mut Registry,
     observed: &mut HashMap<String, IpAddr>,
     seen: &mut ObservationSet,
-) {
+) -> bool {
     let url = format!("{}/v1/peers", base.trim_end_matches('/'));
     let table = match client.get(&url).send().await {
         Ok(r) => r.json::<PeersResponse>().await,
@@ -359,7 +369,7 @@ async fn fetch(
         Ok(t) => t,
         Err(e) => {
             tracing::warn!(lighthouse = %base, error = %e, "fetching peers failed");
-            return;
+            return false;
         }
     };
     for p in table.peers {
@@ -391,6 +401,7 @@ async fn fetch(
             tracing::warn!(lighthouse = %base, error = %e, "dropping invalid observation");
         }
     }
+    true
 }
 
 /// Registry entries → path-selection input. Candidate order:

@@ -5,6 +5,7 @@
 //! orbitae lighthouse     enrolment API (allocation + certificate issuing)
 //! orbitae enroll         first-boot enrolment of a node
 //! orbitae renew          renew the node certificate now (the agent does it on its own)
+//! orbitae token add      register a one-time join token in etcd
 //! orbitae agent          run the node agent (wg0 + paths)
 //! ```
 
@@ -82,8 +83,26 @@ enum Cmd {
         #[command(subcommand)]
         cmd: TlsCmd,
     },
+    /// Join tokens (admin: talks to etcd directly).
+    Token {
+        #[command(subcommand)]
+        cmd: TokenCmd,
+    },
     /// Run the node agent.
     Agent(agent::Args),
+}
+
+#[derive(Subcommand)]
+enum TokenCmd {
+    /// Register a one-time join token and print it. Run where etcd is
+    /// reachable (a lighthouse). The store keeps only its hash.
+    Add {
+        #[arg(long, env = "ORBITAE_ETCD", value_delimiter = ',', required = true)]
+        etcd: Vec<String>,
+        /// Roles the token allows.
+        #[arg(long, value_delimiter = ',', default_value = "worker")]
+        roles: Vec<Role>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -188,8 +207,34 @@ async fn main() -> anyhow::Result<()> {
             );
             Ok(())
         }
+        Cmd::Token {
+            cmd: TokenCmd::Add { etcd, roles },
+        } => token_add(&etcd, roles).await,
         Cmd::Agent(args) => agent::run(args).await,
     }
+}
+
+#[cfg(feature = "etcd")]
+async fn token_add(etcd: &[String], roles: Vec<Role>) -> anyhow::Result<()> {
+    use orbitae_alloc::{AllocStore, TokenHash};
+    use std::io::Read;
+    let mut raw = [0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut raw)?;
+    let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    let store = orbitae_alloc::etcd::EtcdStore::connect(etcd, None)
+        .await
+        .map_err(|e| anyhow::anyhow!("etcd: {e}"))?;
+    store
+        .add_token(TokenHash::of(&token), roles)
+        .await
+        .map_err(|e| anyhow::anyhow!("register token: {e}"))?;
+    println!("{token}");
+    Ok(())
+}
+
+#[cfg(not(feature = "etcd"))]
+async fn token_add(_: &[String], _: Vec<Role>) -> anyhow::Result<()> {
+    anyhow::bail!("built without the `etcd` feature")
 }
 
 fn hostname() -> anyhow::Result<String> {
