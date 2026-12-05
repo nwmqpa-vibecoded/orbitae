@@ -28,8 +28,11 @@ Node identity comes from certificates alone: there are no hardcoded IPs.
   The CSR proves the identity key, and the stored allocation decides the IP and roles.
   Deleting an allocation stops that node's renewals. An expired certificate needs a new enrolment.
 - **Observations.** Lighthouses sign the endpoint their WireGuard sees for each node (its real NAT mapping); only `lighthouse`-role certs may.
-- **Paths.** Each peer is punched first, then goes Direct (the kernel roams the endpoint) or Relayed (sticky relay, backoff, rotating candidate endpoints).
+- **Paths.** Each peer is punched first, then goes Direct (the kernel roams the endpoint) or Relayed (backoff, rotating candidate endpoints).
   The WireGuard planner never puts an identical prefix on two peers.
+- **Relays.** Both ends of a relayed pair must use the same lighthouse: WireGuard drops a packet arriving from a peer whose allowed IPs don't hold its source.
+  So each pair's relay is chosen by rendezvous hashing over the two node keys, among the lighthouses with a fresh handshake, and both ends compute the same answer.
+  A sticky default relay carries the mesh-wide catch-all for nodes not known yet.
 - **Restarts.** A restarted agent keeps `wg0` as it finds it when the key, port, MTU and address still match, so WireGuard sessions survive upgrades.
   It changes no peer until a lighthouse has answered.
   (Reconfiguring `wg0` would drop every peer, cutting a NAT'd node off until its own handshake retry, about 15 s.)
@@ -94,9 +97,10 @@ Join a worker (any Linux host with the binary, behind NAT or not):
 ssh root@192.0.2.10 orbitae token add --etcd http://127.0.0.1:2379 --roles worker > token   # one-time
 ORBITAE_JOIN_TOKEN=$(cat token) orbitae enroll --lighthouse https://192.0.2.10:8443 \
   --name my-node --roles worker --lighthouse-ca deploy/secrets/tls-ca.pem && rm token
-orbitae agent --lighthouse https://192.0.2.20:8443,https://192.0.2.10:8443,https://192.0.2.30:8443
+sudo scripts/install-agent.sh https://192.0.2.20:8443,https://192.0.2.10:8443,https://192.0.2.30:8443
 ```
 
+`install-agent.sh` installs the agent as an enabled systemd service (`orbitae agent --lighthouse ...` runs it in the foreground instead).
 On NixOS: `services.orbitae.enroll.tokenFile` + `services.orbitae.agent`.
 
 ## Kubernetes (kubeadm over the mesh)
@@ -114,6 +118,9 @@ It follows the layout of `nebulis-proxmox/nixos`: NixOS owns the packages, CRI-O
   A pod reaching another node's mesh IP, such as an API server behind the `kubernetes` service, goes through that path.
 - **Non-NixOS workers:** `scripts/k8s-worker.sh` installs CRI-O and kubeadm from pkgs.k8s.io and joins.
   It is tested on the Kiri machine, a privileged container behind NAT, where it uses the `vfs` storage driver.
+  What must survive a reboot is written as configuration: the kubelet waits for the agent's `wg0` and restores the API host entry before each start (Kiri, like Docker, regenerates `/etc/hosts`), plus a sysctl file and a tmpfiles link for the kubelet's DNS.
+  Re-run it with no argument on a joined node to apply these.
+  The Kiri worker comes back on its own after `kiri machine restart`.
 
 ```bash
 scripts/k8s-test.sh 4   # nodes Ready on mesh IPs; pod->pod on every node pair; DNS; services; API via service; no relay drops

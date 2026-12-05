@@ -19,7 +19,12 @@
 //! proves the direct path does the /32 move over.
 //!
 //! **Relaying is routed** through a lighthouse's `wg0` (it decrypts and
-//! re-encrypts). A lighthouse runs its table in [`PathTable::hub`] mode: every
+//! re-encrypts). Both ends of a relayed pair must use the *same* lighthouse:
+//! WireGuard accepts a packet only from the peer whose allowed IPs hold its
+//! source, so if A sends to B through L1 while B has A's /32 on L2, B drops
+//! it. Each pair's relay is picked by rendezvous hashing over the two node
+//! keys ([`PathTable::pair_relay`]): both ends get the same answer without
+//! talking. The default relay only carries the mesh catch-all. A lighthouse runs its table in [`PathTable::hub`] mode: every
 //! node is a peer with its /32 and no endpoint opinion (nodes dial in and keep
 //! the NAT mapping alive), so it can forward between any two nodes. A UDP-forwarding relay that keeps end-to-end encryption is a
 //! later option; see the README.
@@ -184,7 +189,32 @@ impl PathTable {
             self.states.insert(r.public_key, next);
         }
 
-        self.desired(&remotes)
+        self.desired(&remotes, stats)
+    }
+
+    /// The lighthouse relaying between us and `remote`: of the lighthouses we
+    /// have a fresh handshake with, the one ranked first by rendezvous hashing
+    /// of (the pair, the lighthouse). The other end computes the same ranking,
+    /// and a lighthouse that is down for both moves the pair to the same next
+    /// one. Only a lighthouse reachable from one end alone splits them.
+    /// Without any fresh lighthouse: the default relay.
+    fn pair_relay(
+        &self,
+        remote: &PublicKey,
+        lighthouses: &[&&Remote],
+        stats: &BTreeMap<PublicKey, PeerStats>,
+    ) -> Option<PublicKey> {
+        let (a, b) = if self.me <= *remote {
+            (&self.me, remote)
+        } else {
+            (remote, &self.me)
+        };
+        lighthouses
+            .iter()
+            .filter(|l| self.fresh(stats, &l.public_key))
+            .max_by_key(|l| (rendezvous(a, b, &l.public_key), l.public_key))
+            .map(|l| l.public_key)
+            .or(self.relay)
     }
 
     /// Keep the current relay while it's healthy (avoids flapping); otherwise
@@ -331,9 +361,16 @@ impl PathTable {
             .collect()
     }
 
-    fn desired(&self, remotes: &[&Remote]) -> Vec<Peer> {
+    fn desired(&self, remotes: &[&Remote], stats: &BTreeMap<PublicKey, PeerStats>) -> Vec<Peer> {
         let host = |ip: Ipv4Addr| IpNet::V4(Ipv4Net::new(ip, 32).expect("/32"));
-        let mut relayed_ips = BTreeSet::new();
+        let lighthouses: Vec<&&Remote> = remotes.iter().filter(|r| r.is_lighthouse).collect();
+        // Relayed /32s, per relaying lighthouse.
+        let mut relayed: BTreeMap<PublicKey, BTreeSet<IpNet>> = BTreeMap::new();
+        let mut relay_via = |r: &Remote| {
+            if let Some(l) = self.pair_relay(&r.public_key, &lighthouses, stats) {
+                relayed.entry(l).or_default().insert(host(r.mesh_ip));
+            }
+        };
         let mut out = Vec::new();
 
         for r in remotes.iter().filter(|r| !r.is_lighthouse) {
@@ -342,11 +379,11 @@ impl PathTable {
                 // the peer when its NAT mapping changes (roaming).
                 Some(PathState::Direct { .. }) => (None, BTreeSet::from([host(r.mesh_ip)])),
                 Some(PathState::Punching { endpoint, .. }) => {
-                    relayed_ips.insert(host(r.mesh_ip));
+                    relay_via(r);
                     (Some(*endpoint), BTreeSet::new())
                 }
                 Some(PathState::Relayed { .. }) | None => {
-                    relayed_ips.insert(host(r.mesh_ip));
+                    relay_via(r);
                     (None, BTreeSet::new())
                 }
             };
@@ -366,10 +403,11 @@ impl PathTable {
 
         for r in remotes.iter().filter(|r| r.is_lighthouse) {
             let mut allowed = BTreeSet::from([host(r.mesh_ip)]);
+            // Explicit /32s for the nodes this lighthouse relays for us...
+            allowed.extend(relayed.remove(&r.public_key).unwrap_or_default());
+            // ...and, on the default relay, the mesh prefix as a catch-all for
+            // nodes we don't know about yet.
             if Some(r.public_key) == self.relay {
-                // Explicit /32s for relayed nodes, plus the mesh prefix as a
-                // catch-all for nodes we don't know about yet.
-                allowed.extend(relayed_ips.iter().copied());
                 allowed.insert(IpNet::V4(self.mesh));
             }
             out.push(Peer {
@@ -381,6 +419,23 @@ impl PathTable {
         }
         out
     }
+}
+
+/// Rendezvous-hashing score of lighthouse `l` for the pair (`a`, `b`).
+/// Spelled out (FNV-1a, then a SplitMix64 finaliser) rather than `std`'s
+/// hasher, which may change between Rust releases: both ends of a pair may
+/// run different builds and must still agree.
+fn rendezvous(a: &PublicKey, b: &PublicKey, l: &PublicKey) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in a.iter().chain(b).chain(l) {
+        h ^= u64::from(*byte);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
 }
 
 #[cfg(test)]
@@ -620,6 +675,96 @@ mod tests {
                 started: 3,
                 failures: 0
             })
+        );
+    }
+
+    /// Both ends of a relayed pair, each with its own table and handshakes.
+    fn pair_views_with(
+        a: PublicKey,
+        b: PublicKey,
+        stats_a: &BTreeMap<PublicKey, PeerStats>,
+        stats_b: &BTreeMap<PublicKey, PeerStats>,
+    ) -> (Vec<Peer>, Vec<Peer>) {
+        let node = |key, last| Remote {
+            public_key: key,
+            mesh_ip: Ipv4Addr::new(10, 100, 0, last),
+            endpoints: vec![],
+            is_lighthouse: false,
+        };
+        let lhs: Vec<Remote> = remotes(&[])
+            .into_iter()
+            .filter(|r| r.is_lighthouse)
+            .collect();
+        let mut all = lhs.clone();
+        all.push(node(a, 10));
+        all.push(node(b, 11));
+        let mesh = "10.100.0.0/16".parse().unwrap();
+        let mut ta = PathTable::new(Config::default(), a, mesh);
+        let mut tb = PathTable::new(Config::default(), b, mesh);
+        (ta.tick(0, &all, stats_a), tb.tick(0, &all, stats_b))
+    }
+
+    fn pair_views(a: PublicKey, b: PublicKey, fresh: &[PublicKey]) -> (Vec<Peer>, Vec<Peer>) {
+        pair_views_with(a, b, &stats(fresh), &stats(fresh))
+    }
+
+    /// Both lighthouses fresh, but each end sees a different one as freshest
+    /// (what happened live: each node took its freshest as its relay).
+    fn crossed_stats() -> (
+        BTreeMap<PublicKey, PeerStats>,
+        BTreeMap<PublicKey, PeerStats>,
+    ) {
+        let (mut sa, mut sb) = (stats(&[LH1, LH2]), stats(&[LH1, LH2]));
+        sa.get_mut(&LH2).unwrap().handshake_age_secs = Some(1);
+        sb.get_mut(&LH1).unwrap().handshake_age_secs = Some(1);
+        (sa, sb)
+    }
+
+    /// The lighthouse holding `ip` in a peer set.
+    fn relay_of(peers: &[Peer], ip: &str) -> PublicKey {
+        let ip: IpNet = ip.parse().unwrap();
+        let holders: Vec<_> = peers
+            .iter()
+            .filter(|p| p.allowed_ips.contains(&ip))
+            .collect();
+        assert_eq!(holders.len(), 1, "exactly one peer routes {ip}");
+        holders[0].public_key
+    }
+
+    #[test]
+    fn both_ends_of_a_pair_pick_the_same_relay() {
+        let mut used = BTreeSet::new();
+        for n in 10..40u8 {
+            let (a, b) = ([n; 32], [n + 100; 32]);
+            let (sa, sb) = crossed_stats();
+            let (pa, pb) = pair_views_with(a, b, &sa, &sb);
+            let via_a = relay_of(&pa, "10.100.0.11/32");
+            assert_eq!(via_a, relay_of(&pb, "10.100.0.10/32"), "pair {n}");
+            used.insert(via_a);
+            orbitae_wg::plan(&[], &pa).expect("never the same prefix on two peers");
+        }
+        assert_eq!(used.len(), 2, "pairs spread over the lighthouses");
+    }
+
+    #[test]
+    fn pair_fails_over_together() {
+        // Find a pair whose first choice is LH1, then take LH1 away from both.
+        let (a, b) = (10..40u8)
+            .map(|n| ([n; 32], [n + 100; 32]))
+            .find(|(a, b)| relay_of(&pair_views(*a, *b, &[LH1, LH2]).0, "10.100.0.11/32") == LH1)
+            .expect("some pair prefers LH1");
+        let (pa, pb) = pair_views(a, b, &[LH2]);
+        assert_eq!(relay_of(&pa, "10.100.0.11/32"), LH2);
+        assert_eq!(relay_of(&pb, "10.100.0.10/32"), LH2);
+    }
+
+    #[test]
+    fn rendezvous_is_stable_across_builds() {
+        // Nodes running different builds must rank lighthouses alike: pin it.
+        // (Computed independently: FNV-1a 64 over 1×32, 2×32, 3×32, then SplitMix64's finaliser.)
+        assert_eq!(
+            rendezvous(&[1; 32], &[2; 32], &[3; 32]),
+            0x3274_dc71_0986_00e1
         );
     }
 }
