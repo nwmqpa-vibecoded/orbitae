@@ -14,8 +14,11 @@
 //! verified records, and lighthouses pull each other's tables (`--gossip`), so
 //! one behind a load balancer still ends up with every record.
 //!
-//! TODO(prod): honour X-Forwarded-For from a trusted proxy for `observed_ip`.
-//! TODO(prod): serve TLS (or sit behind Pangolin/Cloudflare): the join token
+//! Transport: HTTPS with `--tls-cert`/`--tls-key` (SIGHUP reloads them), or
+//! plain HTTP behind a TLS-terminating gateway (`--trusted-proxy`). See
+//! [`crate::tls`] for what plain HTTP would expose.
+//!
+//! TODO(prod): rate-limit `/v1/enroll`. (or sit behind Pangolin/Cloudflare): the join token
 //! travels in the request body. Rate-limit `/v1/enroll`.
 
 use std::collections::HashMap;
@@ -74,6 +77,19 @@ pub struct Args {
     gossip: Vec<String>,
     #[arg(long, default_value_t = 10)]
     gossip_secs: u64,
+    /// CA for other lighthouses' TLS certificates when gossiping (default:
+    /// public web roots).
+    #[arg(long)]
+    gossip_ca: Option<PathBuf>,
+    /// Serve HTTPS with this certificate chain (PEM). Reloaded on SIGHUP.
+    #[arg(long, requires = "tls_key")]
+    tls_cert: Option<PathBuf>,
+    #[arg(long, requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
+    /// A TLS-terminating gateway in front of us (CIDR, repeatable): requests
+    /// from it are trusted for `X-Forwarded-For`.
+    #[arg(long = "trusted-proxy", value_delimiter = ',')]
+    trusted_proxies: Vec<ipnet::IpNet>,
 }
 
 pub struct App {
@@ -81,6 +97,8 @@ pub struct App {
     pub ca: Authority,
     pub cert_validity: time::Duration,
     pub registry: Mutex<RegistryState>,
+    /// Peers whose `X-Forwarded-For` we believe (our TLS gateway).
+    pub trusted_proxies: Vec<ipnet::IpNet>,
 }
 
 #[derive(Default)]
@@ -103,6 +121,7 @@ impl App {
             ca,
             cert_validity,
             registry: Mutex::default(),
+            trusted_proxies: Vec::new(),
         }
     }
 
@@ -200,37 +219,56 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("register dev token: {e}"))?;
     }
 
-    let app = Arc::new(App::new(
+    let mut app = App::new(
         Allocator::new(store, args.pool),
         ca,
         args.cert_validity_secs
             .map(time::Duration::seconds)
             .unwrap_or(time::Duration::days(args.cert_days)),
-    ));
+    );
+    app.trusted_proxies = args.trusted_proxies.clone();
+    let app = Arc::new(app);
     if !args.gossip.is_empty() {
+        let ca = args
+            .gossip_ca
+            .as_deref()
+            .map(std::fs::read_to_string)
+            .transpose()?;
+        let client = crate::tls::client(ca.as_deref(), Duration::from_secs(5))?;
         tokio::spawn(gossip(
             app.clone(),
+            client,
             args.gossip.clone(),
             Duration::from_secs(args.gossip_secs),
         ));
     }
-    let listener = tokio::net::TcpListener::bind(args.listen).await?;
-    tracing::info!(listen = %args.listen, pool = %args.pool, "lighthouse API up");
-    axum::serve(
-        listener,
-        router(app).into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
+    let svc = router(app).into_make_service_with_connect_info::<SocketAddr>();
+
+    if let (Some(cert), Some(key)) = (args.tls_cert, args.tls_key) {
+        let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key).await?;
+        #[cfg(unix)]
+        tokio::spawn(crate::tls::reload_on_sighup(config.clone(), cert, key));
+        tracing::info!(listen = %args.listen, pool = %args.pool, "lighthouse API up (HTTPS)");
+        axum_server::bind_rustls(args.listen, config)
+            .serve(svc)
+            .await?;
+    } else {
+        if args.trusted_proxies.is_empty() {
+            tracing::warn!(
+                "serving plain HTTP with no --trusted-proxy: join tokens travel in clear \
+                 unless a TLS gateway sits in front (then say so with --trusted-proxy)"
+            );
+        }
+        let listener = tokio::net::TcpListener::bind(args.listen).await?;
+        tracing::info!(listen = %args.listen, pool = %args.pool, "lighthouse API up (HTTP)");
+        axum::serve(listener, svc).await?;
+    }
     Ok(())
 }
 
 /// Pull every other lighthouse's table and merge it. Records are
 /// self-authenticating, so a peer lighthouse can't inject anything forged.
-async fn gossip(app: Arc<App>, peers: Vec<String>, every: Duration) {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .expect("http client");
+async fn gossip(app: Arc<App>, client: reqwest::Client, peers: Vec<String>, every: Duration) {
     let mut ticker = tokio::time::interval(every);
     loop {
         ticker.tick().await;
@@ -331,16 +369,19 @@ async fn enroll(State(app): State<Arc<App>>, Json(req): Json<EnrollRequest>) -> 
 async fn announce(
     State(app): State<Arc<App>>,
     ConnectInfo(from): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<AnnounceRequest>,
 ) -> Response {
     let rec = match decode_record(&req.record) {
         Ok(r) => r,
         Err(e) => return error(StatusCode::BAD_REQUEST, format!("bad record: {e}")),
     };
-    match app.ingest(rec, Some(from.ip())) {
+    let forwarded = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok());
+    let observed_ip = crate::tls::client_ip(from.ip(), forwarded, &app.trusted_proxies);
+    match app.ingest(rec, observed_ip) {
         Ok(Outcome::Expired) => error(StatusCode::BAD_REQUEST, "record already expired"),
         // Stale is fine (a retry or reordering): the newer record stays.
-        Ok(_) => Json(AnnounceResponse { observed: from }).into_response(),
+        Ok(_) => Json(AnnounceResponse { observed_ip }).into_response(),
         Err(e) => error(StatusCode::FORBIDDEN, format!("rejected: {e}")),
     }
 }
@@ -910,6 +951,43 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         let msg = resp.into_body().collect().await.unwrap().to_bytes();
         assert!(String::from_utf8_lossy(&msg).contains("re-enrol"));
+    }
+
+    #[tokio::test]
+    async fn behind_a_trusted_gateway_the_forwarded_client_ip_is_observed() {
+        use axum::extract::connect_info::MockConnectInfo;
+        let mem = Arc::new(MemStore::new());
+        let store: Arc<dyn AllocStore> = mem.clone();
+        let mut app = App::new(
+            Allocator::new(store, "10.100.0.0/16".parse().unwrap()),
+            Authority::generate("test CA", "mesh").unwrap(),
+            time::Duration::days(30),
+        );
+        app.trusted_proxies = vec!["10.0.0.0/24".parse().unwrap()];
+        let app = Arc::new(app);
+        let (keys, cert) = enrolled(&app, "home-1", "t-home", vec![Role::Worker]).await;
+
+        let body = AnnounceRequest {
+            record: encode_record(&signed(&keys, &cert, 1)),
+        };
+        let req = Request::post("/v1/announce")
+            .header("content-type", "application/json")
+            .header("x-forwarded-for", "6.6.6.6, 198.51.100.7")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let resp = router(app.clone())
+            .layer(MockConnectInfo(
+                "10.0.0.5:44000".parse::<SocketAddr>().unwrap(),
+            ))
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            get_peers(&app).await.peers[0].observed_ip,
+            Some("198.51.100.7".parse().unwrap()),
+            "the client, not the gateway, and not the spoofable left part"
+        );
     }
 
     #[test]

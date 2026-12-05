@@ -46,8 +46,9 @@ pub struct AnnounceRequest {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AnnounceResponse {
-    /// Source address the lighthouse saw (STUN-like: our public IP if NATed).
-    pub observed: std::net::SocketAddr,
+    /// Our address as the lighthouse saw it (STUN-like: our public IP if
+    /// NATed). `None` behind a proxy that didn't say.
+    pub observed_ip: Option<std::net::IpAddr>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

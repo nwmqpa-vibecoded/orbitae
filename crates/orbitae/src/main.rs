@@ -14,6 +14,7 @@ mod lighthouse;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // relaying is Linux-only
 mod relay;
 mod state;
+mod tls;
 
 use std::path::PathBuf;
 
@@ -52,6 +53,13 @@ enum Cmd {
         roles: Vec<Role>,
         #[arg(long, default_value = "/var/lib/orbitae")]
         state_dir: PathBuf,
+        /// CA of the lighthouse API's TLS certificate (if not publicly trusted).
+        /// Saved in the state directory for the agent and renewals.
+        #[arg(long, env = "ORBITAE_LIGHTHOUSE_CA")]
+        lighthouse_ca: Option<PathBuf>,
+        /// Allow sending the join token over plain HTTP to a remote host.
+        #[arg(long)]
+        allow_http: bool,
     },
     /// Renew the node certificate now. The agent renews on its own; this is
     /// for operators and scripts.
@@ -66,9 +74,32 @@ enum Cmd {
         lighthouses: Vec<String>,
         #[arg(long, default_value = "/var/lib/orbitae")]
         state_dir: PathBuf,
+        #[arg(long, env = "ORBITAE_LIGHTHOUSE_CA")]
+        lighthouse_ca: Option<PathBuf>,
+    },
+    /// Development helpers for the lighthouse API's TLS.
+    Tls {
+        #[command(subcommand)]
+        cmd: TlsCmd,
     },
     /// Run the node agent.
     Agent(agent::Args),
+}
+
+#[derive(Subcommand)]
+enum TlsCmd {
+    /// Create a private CA and a server certificate for the lighthouse API
+    /// (`ca.pem`, `tls.crt`, `tls.key`). Production: a real certificate, or
+    /// a gateway in front.
+    SelfSigned {
+        #[arg(long)]
+        out: PathBuf,
+        /// DNS names or IP addresses the lighthouse is reached at (repeatable).
+        #[arg(long = "name", required = true)]
+        names: Vec<String>,
+        #[arg(long, default_value_t = 365)]
+        days: i64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -108,12 +139,23 @@ async fn main() -> anyhow::Result<()> {
             name,
             roles,
             state_dir,
+            lighthouse_ca,
+            allow_http,
         } => {
             let name = match name {
                 Some(n) => n,
                 None => hostname()?,
             };
-            let cert = state::enroll(&lighthouse, &token, &name, &roles, &state_dir).await?;
+            let cert = state::enroll(
+                &lighthouse,
+                &token,
+                &name,
+                &roles,
+                &state_dir,
+                lighthouse_ca.as_deref(),
+                allow_http,
+            )
+            .await?;
             println!(
                 "enrolled {} as {} (roles: {})",
                 cert.name,
@@ -122,11 +164,22 @@ async fn main() -> anyhow::Result<()> {
             );
             Ok(())
         }
+        Cmd::Tls {
+            cmd: TlsCmd::SelfSigned { out, names, days },
+        } => {
+            tls::self_signed(&out, &names, days)?;
+            println!(
+                "wrote {0}/ca.pem, {0}/tls.crt, {0}/tls.key (give ca.pem to clients: --lighthouse-ca)",
+                out.display()
+            );
+            Ok(())
+        }
         Cmd::Renew {
             lighthouses,
             state_dir,
+            lighthouse_ca,
         } => {
-            let cert = state::renew(&lighthouses, &state_dir).await?;
+            let cert = state::renew(&lighthouses, &state_dir, lighthouse_ca.as_deref()).await?;
             let expires = time::OffsetDateTime::from_unix_timestamp(cert.not_after_unix)?
                 .format(&time::format_description::well_known::Rfc3339)?;
             println!(

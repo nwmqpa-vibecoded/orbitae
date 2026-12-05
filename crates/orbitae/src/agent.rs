@@ -71,6 +71,10 @@ pub struct Args {
     /// Renew this many seconds before expiry (default: a third of the lifetime).
     #[arg(long)]
     renew_before_secs: Option<i64>,
+    /// CA of the lighthouse API's TLS certificate (default: the one saved at
+    /// enrolment, else public web roots).
+    #[arg(long, env = "ORBITAE_LIGHTHOUSE_CA")]
+    lighthouse_ca: Option<PathBuf>,
 }
 
 pub async fn run(args: Args) -> anyhow::Result<()> {
@@ -146,9 +150,8 @@ async fn control_loop(
     let mut next_announce = 0i64;
     let mut next_renew = 0i64;
     let mut renew_failures = 0u32;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()?;
+    let tls_ca = crate::tls::lighthouse_ca(args.lighthouse_ca.as_deref(), &state.dir)?;
+    let client = crate::tls::client(tls_ca.as_deref(), Duration::from_secs(3))?;
     if args.lighthouses.is_empty() {
         tracing::warn!("no --lighthouse given: this node will not find any peers");
     }
@@ -165,7 +168,9 @@ async fn control_loop(
         }
         let unix = time::OffsetDateTime::now_utc().unix_timestamp();
         if unix >= cert.renew_at(args.renew_before_secs) && unix >= next_renew {
-            match crate::state::renew(&args.lighthouses, &state.dir).await {
+            match crate::state::renew(&args.lighthouses, &state.dir, args.lighthouse_ca.as_deref())
+                .await
+            {
                 Ok(new) => {
                     tracing::info!(
                         valid_for_secs = new.not_after_unix - unix,

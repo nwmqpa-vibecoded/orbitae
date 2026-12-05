@@ -4,7 +4,9 @@
 //! <state_dir>/identity.der   Ed25519 identity key, PKCS#8 (0600)
 //! <state_dir>/wg.key         X25519 WireGuard secret, raw 32 bytes (0600)
 //! <state_dir>/node.pem       certificate (mesh IP, WireGuard key, roles)
-//! <state_dir>/ca.pem         trusted CA
+//! <state_dir>/ca.pem         trusted CA (mesh)
+//! <state_dir>/lighthouse-ca.pem  CA for the lighthouse API's TLS (optional,
+//!                            saved by `enroll --lighthouse-ca`)
 //! <state_dir>/seq            announcement sequence number (only ever goes up)
 //! ```
 //!
@@ -103,13 +105,17 @@ impl NodeState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn enroll(
     lighthouse: &str,
     token: &str,
     name: &str,
     roles: &[Role],
     state_dir: &Path,
+    lighthouse_ca: Option<&Path>,
+    allow_http: bool,
 ) -> anyhow::Result<NodeCert> {
+    crate::tls::check_secret_url(lighthouse, allow_http)?;
     let state = NodeState::new(state_dir);
     let keys = state.load_or_create_keys()?;
     let body = EnrollRequest {
@@ -118,9 +124,8 @@ pub async fn enroll(
         roles: roles.to_vec(),
     };
     let url = format!("{}/v1/enroll", lighthouse.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()?;
+    let tls_ca = crate::tls::lighthouse_ca(lighthouse_ca, state_dir)?;
+    let client = crate::tls::client(tls_ca.as_deref(), Duration::from_secs(10))?;
 
     let mut delay = Duration::from_secs(1);
     for attempt in 1..=10 {
@@ -140,6 +145,10 @@ pub async fn enroll(
                 );
                 write_atomic(&state.path("ca.pem"), resp.ca_pem.as_bytes())?;
                 write_atomic(&state.path("node.pem"), resp.cert_pem.as_bytes())?;
+                // Remember the lighthouse TLS CA for the agent and renewals.
+                if let (Some(_), Some(pem)) = (lighthouse_ca, &tls_ca) {
+                    write_atomic(&state.path(crate::tls::SAVED_CA), pem.as_bytes())?;
+                }
                 return Ok(cert);
             }
             Ok(resp) if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE => {
@@ -167,7 +176,11 @@ pub async fn enroll(
 /// Renew the node certificate with the first lighthouse that can (any of them
 /// works; one in the minority answers 503 and we move on). Same identity, same
 /// IP; the response is verified before it replaces `node.pem`.
-pub async fn renew(lighthouses: &[String], state_dir: &Path) -> anyhow::Result<NodeCert> {
+pub async fn renew(
+    lighthouses: &[String],
+    state_dir: &Path,
+    lighthouse_ca: Option<&Path>,
+) -> anyhow::Result<NodeCert> {
     let state = NodeState::new(state_dir);
     let keys = state.load_or_create_keys()?;
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -176,9 +189,8 @@ pub async fn renew(lighthouses: &[String], state_dir: &Path) -> anyhow::Result<N
         cert_pem: state.cert_pem()?,
         csr_pem: keys.csr_pem(&current.name)?,
     };
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()?;
+    let tls_ca = crate::tls::lighthouse_ca(lighthouse_ca, state_dir)?;
+    let client = crate::tls::client(tls_ca.as_deref(), Duration::from_secs(10))?;
 
     let mut last_err = anyhow::anyhow!("no lighthouse given");
     for base in lighthouses {

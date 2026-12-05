@@ -34,7 +34,7 @@ echo "==> end-to-end: sites behind NATs, a public lighthouse"
 #   siteA 192.168.1.2 ── natA (cone NAT, rewrites port 51898→40001) 10.77.1.2 ─┐
 #   siteB 192.168.2.2 ── natB (cone NAT, rewrites port 51899→40002) 10.77.2.2 ─┼─ root
 #   siteC 192.168.3.2 ── natC (symmetric NAT: random port per flow) 10.77.3.2 ─┤
-#   orbL  10.77.4.2 (public): lighthouse API :18443 + lighthouse agent ─────────┘
+#   orbL  10.77.4.2 (public): lighthouse API :18443 (HTTPS) + lighthouse agent ─┘
 #
 # Expected: A<->B go direct, which needs the lighthouse's WireGuard-observed
 # ports (the announced 51898/51899 are wrong outside the NATs). A<->C can't be
@@ -45,7 +45,7 @@ WORK=$(mktemp -d -p /opt/target)
 NSS="siteA siteB siteC natA natB natC orbL"
 LH=""
 cleanup() {
-  [ -n "$LH" ] && sudo -n kill "$LH" 2>/dev/null || true
+  [ -n "$LH" ] && sudo -n sh -c "kill $LH" 2>/dev/null || true
   for l in vnatA vnatB vnatC vorbL; do sudo -n ip link del "$l" 2>/dev/null || true; done
   for ns in $NSS; do sudo -n ip netns del "$ns" 2>/dev/null || true; done
 }
@@ -98,38 +98,49 @@ site C 3 "snat to 10.77.3.2:41000-41999 fully-random"
 uplink orbL 4
 
 "$BIN" ca init --out "$WORK/ca" >/dev/null
+"$BIN" tls self-signed --out "$WORK/tls" --name 10.77.4.2 --name 127.0.0.1 >/dev/null
 sudo -n ip netns exec orbL "$BIN" lighthouse --listen 0.0.0.0:18443 \
+  --tls-cert "$WORK/tls/tls.crt" --tls-key "$WORK/tls/tls.key" \
   --ca-cert "$WORK/ca/ca.pem" --ca-key "$WORK/ca/ca.key" \
   --dev-token token-l=lighthouse --dev-token token-a=worker \
   --dev-token token-b=worker --dev-token token-c=worker --cert-validity-secs 40 \
   < /dev/null > "$WORK/lighthouse.log" 2>&1 &
 LH=$!
-for _ in $(seq 1 30); do curl -fs http://10.77.4.2:18443/readyz >/dev/null && break; sleep 0.2; done
+CURL="curl -fs --cacert $WORK/tls/ca.pem"
+for _ in $(seq 1 30); do $CURL https://10.77.4.2:18443/readyz >/dev/null && break; sleep 0.2; done
 
 T0=$(date +%s)   # certificates below live 40s (+5 min backdating for clock skew)
-E="$BIN enroll --lighthouse http://10.77.4.2:18443"
+# A join token must never go over plain HTTP to a remote host by accident.
+if "$BIN" enroll --lighthouse http://10.77.4.2:18443 --token token-a --name x \
+    --state-dir "$WORK/x" > "$WORK/plain.log" 2>&1 || true; grep -q "refusing to send the join token" "$WORK/plain.log"; then
+  echo "==> plain-HTTP enrolment to a remote lighthouse refused by the client"
+else
+  cat "$WORK/plain.log"; echo "!!! plain-HTTP enrolment was not refused"; exit 1
+fi
+# HTTPS from here on; enrol pins the lighthouse CA and saves it for the agent.
+E="$BIN enroll --lighthouse https://10.77.4.2:18443 --lighthouse-ca $WORK/tls/ca.pem"
 $E --token token-l --name lh-1 --roles lighthouse --state-dir "$WORK/l"   # 10.100.0.1
 $E --token token-a --name site-a --state-dir "$WORK/a"                    # 10.100.0.2
 $E --token token-a --name site-a --state-dir "$WORK/a"                    # idempotent: same IP
 $E --token token-b --name site-b --state-dir "$WORK/b"                    # 10.100.0.3
 $E --token token-c --name site-c --state-dir "$WORK/c"                    # 10.100.0.4
-# Manual renewal (no token): same IP, new certificate.
-"$BIN" renew --lighthouse http://10.77.4.2:18443 --state-dir "$WORK/a"
+# Manual renewal (no token): same IP, new certificate. TLS CA from the state dir.
+"$BIN" renew --lighthouse https://10.77.4.2:18443 --state-dir "$WORK/a"
 
 agent() { # ns state port lighthouse-url [extra args]
   local ns=$1 st=$2 port=$3 url=$4; shift 4
   sudo -n ip netns exec "$ns" timeout 75 "$BIN" agent --state-dir "$WORK/$st" --interface orb0 \
     --listen-port "$port" --tick-secs 1 --lighthouse "$url" --renew-before-secs 30 "$@" < /dev/null > "$WORK/agent-$st.log" 2>&1 &
 }
-agent orbL  l 51897 http://127.0.0.1:18443 --advertise 10.77.4.2:51897; L=$!
-agent siteA a 51898 http://10.77.4.2:18443; A=$!
-agent siteB b 51899 http://10.77.4.2:18443; B=$!
-agent siteC c 51900 http://10.77.4.2:18443; C=$!
+agent orbL  l 51897 https://127.0.0.1:18443 --advertise 10.77.4.2:51897; L=$!
+agent siteA a 51898 https://10.77.4.2:18443; A=$!
+agent siteB b 51899 https://10.77.4.2:18443; B=$!
+agent siteC c 51900 https://10.77.4.2:18443; C=$!
 
 fail() {
   echo "!!! $*"
   sudo -n ip netns exec siteA wg show orb0 2>/dev/null || true
-  echo "--- lighthouse observations: $(curl -fs http://10.77.4.2:18443/v1/peers | grep -o '"observations":\[[^]]*\]' | tr ',' '\n' | grep -c '"' || true)"
+  echo "--- lighthouse observations: $($CURL https://10.77.4.2:18443/v1/peers | grep -o '"observations":\[[^]]*\]' | tr ',' '\n' | grep -c '"' || true)"
   tail -n 15 "$WORK"/agent-*.log
   exit 1
 }
@@ -216,4 +227,13 @@ if sudo -n ip netns exec orbL nft list table inet orbitae_relay >/dev/null 2>&1;
   fail "relay table left behind after SIGTERM"
 fi
 echo "==> relay table removed on shutdown"
+
+# Certificate rotation on the lighthouse API: new files + SIGHUP, no restart.
+"$BIN" tls self-signed --out "$WORK/tls2" --name 10.77.4.2 --name 127.0.0.1 >/dev/null
+cp "$WORK/tls2/tls.crt" "$WORK/tls/tls.crt"; cp "$WORK/tls2/tls.key" "$WORK/tls/tls.key"
+sudo -n sh -c "kill -HUP $LH"
+sleep 1
+curl -fs --cacert "$WORK/tls2/ca.pem" https://10.77.4.2:18443/readyz >/dev/null || fail "new TLS certificate not served after SIGHUP"
+curl -fs --cacert "$WORK/tls/ca.pem" https://10.77.4.2:18443/readyz >/dev/null 2>&1 && fail "old TLS certificate still served after SIGHUP"
+echo "==> lighthouse TLS certificate reloaded on SIGHUP"
 echo "==> all VM checks passed"

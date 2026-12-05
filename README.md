@@ -16,6 +16,13 @@ Node identity comes from certificates alone: there are no hardcoded IPs.
   - IPs are never reused.
   - In the minority it returns `503` with `Retry-After`.
 - **Announcements.** Nodes sign "where I am" records. Lighthouses relay them without being trusted: the highest `seq` wins, records expire, and no consensus is needed.
+- **Transport.** TLS on the lighthouse API is optional.
+  - Either the lighthouse serves HTTPS itself (`--tls-cert`/`--tls-key`, reloaded on SIGHUP), or a gateway in front terminates TLS.
+    With a gateway, pass `--trusted-proxy <cidr>` so `X-Forwarded-For` gives the real client IP.
+  - Clients use the public web roots, or pin a CA with `--lighthouse-ca`. `enroll` saves the pinned CA for the agent and renewals.
+  - The only secret is the join token, so `enroll` refuses plain `http://` to a remote host unless `--allow-http`.
+    Everything else is public or signed end to end.
+  - `orbitae tls self-signed` makes a dev CA and server certificate.
 - **Renewal.** Certificates are short-lived (30 days by default) and stand in for revocation.
   Agents renew once a third of the lifetime remains (`POST /v1/renew`, or `orbitae renew` by hand), with no join token.
   The CSR proves the identity key, and the stored allocation decides the IP and roles.
@@ -41,7 +48,7 @@ direnv allow        # or: devenv shell
 devenv up           # local single-member etcd
 check-all           # fmt + clippy + tests
 cargo test -p orbitae-alloc --features etcd   # with ORBITAE_ETCD set (devenv sets it)
-vm-test             # Kiri VM: kernel WireGuard + sites behind cone/symmetric NATs: direct, relayed, isolation, cert rollover
+vm-test             # Kiri VM: kernel WireGuard + sites behind cone/symmetric NATs over HTTPS: direct, relayed, isolation, cert rollover, TLS reload
 ```
 
 ## Roadmap / TODO
@@ -66,7 +73,7 @@ Also open:
 - several lighthouses: a node behind symmetric NAT is seen at a different port by each; the punch rotates through them, but only relaying works there
 - relay next to other firewalls: a `drop` forward policy elsewhere (Docker, `FORWARD DROP`) still applies;
   a lighthouse that is also a Kubernetes node must allow `wg0` <-> pod network (`--relay-allow`)
-- TLS + rate limiting on the lighthouse
+- rate limiting on `/v1/enroll`
 - full chain verification (rustls-webpki)
 - a real IANA PEN to replace `1.3.6.1.4.1.99999`
 - sd-notify
