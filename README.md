@@ -51,6 +51,20 @@ cargo test -p orbitae-alloc --features etcd   # with ORBITAE_ETCD set (devenv se
 vm-test             # Kiri VM: kernel WireGuard + sites behind cone/symmetric NATs over HTTPS: direct, relayed, isolation, cert rollover, TLS reload
 ```
 
+## Nix
+
+```bash
+nix build .#orbitae          # this machine (runs the workspace tests in the build)
+nix flake check              # same, as a check
+./scripts/vm-nix-build.sh    # aarch64-linux build inside the Kiri VM (no Linux builder here)
+ORBITAE_BIN=/opt/nixhome/result-orbitae/bin/orbitae ./scripts/vm-test.sh   # e2e on the Nix build
+```
+
+- `packages.{x86_64-linux,aarch64-linux,aarch64-darwin}.orbitae`: Hetzner x86 (CX/CPX/CCX) and Arm (CAX), plus macOS for development.
+  The etcd store is built in; set `withEtcd = false` to drop protoc.
+- `overlays.default` adds `pkgs.orbitae`. The NixOS module comes with the Hetzner deployment.
+- The package source is only `Cargo.*` and `crates/`, so editing scripts or docs doesn't trigger a rebuild.
+
 ## Roadmap / TODO
 
 1. ~~Signed records + cert issuance~~
@@ -77,4 +91,4 @@ Also open:
 - full chain verification (rustls-webpki)
 - a real IANA PEN to replace `1.3.6.1.4.1.99999`
 - sd-notify
-- flake + NixOS module + nixosTest
+- NixOS module (lighthouse, agent, etcd) + nixosTest; deploy to Hetzner

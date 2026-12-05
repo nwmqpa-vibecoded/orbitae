@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Runs INSIDE the Kiri VM (called by scripts/vm-test.sh). See that file.
 set -euo pipefail
+# Never `... | grep -q` under pipefail: grep -q exits on the first match, the
+# writer may then die of SIGPIPE, and pipefail turns a match into a failure.
 REPO="$1"
+BIN_OVERRIDE="${2:-}"
 export CARGO_HOME=/opt/cargo RUSTUP_HOME=/opt/rustup CARGO_TARGET_DIR=/opt/target
 export PATH="$CARGO_HOME/bin:$PATH" DEBIAN_FRONTEND=noninteractive
 
@@ -39,8 +42,13 @@ echo "==> end-to-end: sites behind NATs, a public lighthouse"
 # Expected: A<->B go direct, which needs the lighthouse's WireGuard-observed
 # ports (the announced 51898/51899 are wrong outside the NATs). A<->C can't be
 # punched through a symmetric NAT: relayed by lh-1.
-cargo build --quiet --bin orbitae
-BIN=/opt/target/debug/orbitae
+if [ -n "$BIN_OVERRIDE" ]; then
+  BIN="$BIN_OVERRIDE"
+  echo "--- using $BIN ($("$BIN" --version))"
+else
+  cargo build --quiet --bin orbitae
+  BIN=/opt/target/debug/orbitae
+fi
 WORK=$(mktemp -d -p /opt/target)
 NSS="siteA siteB siteC natA natB natC orbL"
 LH=""
@@ -169,7 +177,7 @@ echo "==> site-a reaches lh-1 through its NAT after ~${T}s"
 DIRECT=""
 for i in $(seq 1 30); do
   if [ "$(handshake "$B_KEY")" != "0" ] && \
-     sudo -n ip netns exec siteA wg show orb0 allowed-ips | grep "$B_KEY" | grep -q 10.100.0.3/32; then
+     sudo -n ip netns exec siteA wg show orb0 allowed-ips | grep "$B_KEY" | grep 10.100.0.3/32 >/dev/null; then
     DIRECT=$i; break
   fi
   sleep 1
@@ -203,7 +211,7 @@ DROPS=$(sudo -n ip netns exec orbL nft list table inet orbitae_relay | grep 'mes
 echo "==> lh-1 refused to forward mesh -> underlay ($DROPS packets dropped)"
 sudo -n ip netns exec siteA ip route del 10.77.3.2/32 dev orb0 2>/dev/null || true
 sleep 2
-sudo -n ip netns exec siteA wg show orb0 allowed-ips | grep -q 10.77.3.2 && fail "agent did not revert tampered allowed-ips"
+sudo -n ip netns exec siteA wg show orb0 allowed-ips | grep 10.77.3.2 >/dev/null && fail "agent did not revert tampered allowed-ips"
 echo "==> site-a agent reverted the tampered peer"
 
 echo "==> renewal: certificates live 40s and agents renew 30s before expiry"

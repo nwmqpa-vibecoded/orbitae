@@ -16,8 +16,10 @@ set -euo pipefail
 VM="${1:-orbitae-lh1}"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 
-if ! kiri machine list | awk 'NR>1 {print $1}' | grep -qx "$VM"; then
+if ! kiri machine list | awk 'NR>1 {print $1}' | grep -x "$VM" >/dev/null; then
   kiri machine create "$VM" --distro debian --systemd
 fi
 
-kiri machine shell "$VM" -- bash "$REPO/scripts/vm-inner.sh" "$REPO"
+# ORBITAE_BIN=<path inside the VM>: run the end-to-end part against that
+# binary (e.g. the Nix build from scripts/vm-nix-build.sh) instead of cargo's.
+kiri machine shell "$VM" -- bash "$REPO/scripts/vm-inner.sh" "$REPO" "${ORBITAE_BIN:-}"

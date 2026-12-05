@@ -60,16 +60,36 @@ pub fn enable(ifname: &str) -> anyhow::Result<()> {
 /// rely on it, and without our table forwarding is back to the host's policy.
 #[cfg(target_os = "linux")]
 pub fn disable() {
-    if let Err(e) = nft(&format!("delete table inet {TABLE}\n")) {
-        tracing::warn!(error = %e, "removing relay table failed");
+    let out = nft_command()
+        .args(["delete", "table", "inet", TABLE])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => tracing::info!("relay table removed"),
+        Ok(o) => tracing::warn!(
+            error = %String::from_utf8_lossy(&o.stderr).trim(),
+            "removing relay table failed"
+        ),
+        Err(e) => tracing::warn!(error = %e, "removing relay table failed"),
     }
+}
+
+/// `nft` in its **own process group**. We run it during shutdown, right
+/// after a SIGTERM; supervisors such as `timeout` (and shells) signal the
+/// whole process group, and a fast shutdown can spawn `nft` before that
+/// group-wide signal lands, killing it mid-cleanup.
+#[cfg(target_os = "linux")]
+fn nft_command() -> std::process::Command {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = std::process::Command::new("nft");
+    cmd.process_group(0);
+    cmd
 }
 
 #[cfg(target_os = "linux")]
 fn nft(script: &str) -> anyhow::Result<()> {
     use std::io::Write;
-    use std::process::{Command, Stdio};
-    let mut child = Command::new("nft")
+    use std::process::Stdio;
+    let mut child = nft_command()
         .args(["-f", "-"])
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
