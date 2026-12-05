@@ -8,6 +8,10 @@
 //! An expired certificate can't renew either: re-enrol with a join token. `GET /readyz`: 200 only if the store can commit, so a
 //! load balancer keeps minority lighthouses out of rotation.
 //!
+//! `POST /v1/tokens`: mint a one-time join token, for an operator holding
+//! the admin token (`--admin-token-file`; off without it). Lets an installer
+//! get tokens through a load-balanced endpoint instead of a lighthouse shell.
+//!
 //! `POST /v1/announce` / `GET /v1/peers`: the soft-state registry of signed
 //! records. `POST /v1/observations`: endpoints this lighthouse's own `wg0`
 //! sees nodes at (signed by its agent, served alongside the records). Works without quorum (it is not consensus): each lighthouse merges
@@ -42,8 +46,8 @@ use orbitae_core::{
 
 use crate::api::{
     AnnounceRequest, AnnounceResponse, EnrollRequest, EnrollResponse, ErrorBody,
-    ObservationsRequest, PeerRecord, PeersResponse, RenewRequest, decode_observation,
-    decode_record, encode_observation, encode_record,
+    ObservationsRequest, PeerRecord, PeersResponse, RenewRequest, TokenRequest, TokenResponse,
+    decode_observation, decode_record, encode_observation, encode_record,
 };
 
 #[derive(clap::Args)]
@@ -88,6 +92,17 @@ pub struct Args {
     /// public web roots).
     #[arg(long)]
     gossip_ca: Option<PathBuf>,
+    /// Also pull from these load-balanced lighthouse endpoints (repeatable),
+    /// verified against the public web roots whatever `--gossip-ca` says: a
+    /// gateway in front of every lighthouse, such as a Cloudflare tunnel. A
+    /// new lighthouse finds the others through it before its own registry
+    /// knows any. Landing on ourselves is a harmless no-op merge.
+    #[arg(long = "gossip-endpoint", value_delimiter = ',')]
+    gossip_endpoints: Vec<String>,
+    /// File holding the admin token that `POST /v1/tokens` requires (as
+    /// `Authorization: Bearer`). Without it, that endpoint is off.
+    #[arg(long)]
+    admin_token_file: Option<PathBuf>,
     /// Serve HTTPS with this certificate chain (PEM). Reloaded on SIGHUP.
     #[arg(long, requires = "tls_key")]
     tls_cert: Option<PathBuf>,
@@ -106,6 +121,8 @@ pub struct App {
     pub registry: Mutex<RegistryState>,
     /// Peers whose `X-Forwarded-For` we believe (our TLS gateway).
     pub trusted_proxies: Vec<ipnet::IpNet>,
+    /// Hash of the admin token for `POST /v1/tokens` (None: endpoint off).
+    pub admin_token: Option<TokenHash>,
 }
 
 #[derive(Default)]
@@ -129,6 +146,7 @@ impl App {
             cert_validity,
             registry: Mutex::default(),
             trusted_proxies: Vec::new(),
+            admin_token: None,
         }
     }
 
@@ -187,6 +205,7 @@ impl App {
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/v1/enroll", post(enroll))
+        .route("/v1/tokens", post(mint_token))
         .route("/v1/renew", post(renew))
         .route("/v1/announce", post(announce))
         .route("/v1/peers", get(peers))
@@ -234,20 +253,30 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             .unwrap_or(time::Duration::days(args.cert_days)),
     );
     app.trusted_proxies = args.trusted_proxies.clone();
+    if let Some(path) = &args.admin_token_file {
+        let token = std::fs::read_to_string(path)?;
+        let token = token.trim();
+        anyhow::ensure!(!token.is_empty(), "{}: empty admin token", path.display());
+        app.admin_token = Some(TokenHash::of(token));
+    }
     let app = Arc::new(app);
-    if !args.gossip.is_empty() || args.gossip_discover {
+    if !args.gossip.is_empty() || args.gossip_discover || !args.gossip_endpoints.is_empty() {
         let ca = args
             .gossip_ca
             .as_deref()
             .map(std::fs::read_to_string)
             .transpose()?;
-        let client = crate::tls::client(ca.as_deref(), Duration::from_secs(5))?;
+        let timeout = Duration::from_secs(5);
         tokio::spawn(gossip(
             app.clone(),
-            client,
+            GossipClients {
+                lighthouses: crate::tls::client(ca.as_deref(), timeout)?,
+                endpoints: crate::tls::client(None, timeout)?,
+            },
             Gossip {
                 fixed: args.gossip.clone(),
                 discover_port: args.gossip_discover.then_some(args.gossip_port),
+                endpoints: args.gossip_endpoints.clone(),
             },
             Duration::from_secs(args.gossip_secs),
         ));
@@ -281,6 +310,15 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 struct Gossip {
     fixed: Vec<String>,
     discover_port: Option<u16>,
+    /// Load-balanced endpoints (public web roots).
+    endpoints: Vec<String>,
+}
+
+/// Lighthouses are checked against `--gossip-ca`, endpoints against the
+/// public web roots.
+struct GossipClients {
+    lighthouses: reqwest::Client,
+    endpoints: reqwest::Client,
 }
 
 impl Gossip {
@@ -304,11 +342,20 @@ impl Gossip {
 
 /// Pull every other lighthouse's table and merge it. Records are
 /// self-authenticating, so a peer lighthouse can't inject anything forged.
-async fn gossip(app: Arc<App>, client: reqwest::Client, who: Gossip, every: Duration) {
+async fn gossip(app: Arc<App>, clients: GossipClients, who: Gossip, every: Duration) {
     let mut ticker = tokio::time::interval(every);
     loop {
         ticker.tick().await;
-        for base in &who.peers(&app) {
+        let targets = who
+            .peers(&app)
+            .into_iter()
+            .map(|p| (p, &clients.lighthouses))
+            .chain(
+                who.endpoints
+                    .iter()
+                    .map(|e| (e.clone(), &clients.endpoints)),
+            );
+        for (base, client) in targets {
             let url = format!("{}/v1/peers", base.trim_end_matches('/'));
             let resp = match client.get(&url).send().await {
                 Ok(r) => r.json::<PeersResponse>().await,
@@ -444,6 +491,64 @@ async fn peers(State(app): State<Arc<App>>) -> Json<PeersResponse> {
     Json(app.snapshot())
 }
 
+/// A fresh one-time join token: 32 random bytes, hex.
+pub fn new_token() -> std::io::Result<String> {
+    use std::io::Read;
+    let mut raw = [0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut raw)?;
+    Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+async fn mint_token(
+    State(app): State<Arc<App>>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<TokenRequest>,
+) -> Response {
+    let Some(admin) = app.admin_token else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "token minting is off on this lighthouse",
+        );
+    };
+    // Compared as hashes: timing reveals nothing about the token itself.
+    let given = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|t| TokenHash::of(t.trim()));
+    if given != Some(admin) {
+        return error(StatusCode::UNAUTHORIZED, "admin token required");
+    }
+    if req.roles.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "a token needs at least one role");
+    }
+    let token = match new_token() {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::error!(error = %e, "no randomness");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+        }
+    };
+    match app
+        .allocator
+        .store()
+        .add_token(TokenHash::of(&token), req.roles.clone())
+        .await
+    {
+        Ok(()) => {
+            tracing::info!(roles = %Role::join(&req.roles), "join token minted");
+            Json(TokenResponse { token }).into_response()
+        }
+        // Unknown outcome: the caller asks again. A token that did commit
+        // was never sent to anyone, so nobody can use it.
+        Err(StoreError::NoQuorum | StoreError::Ambiguous) => unavailable(),
+        Err(e) => {
+            tracing::error!(error = %e, "registering a token failed");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        }
+    }
+}
+
 fn unavailable() -> Response {
     let mut resp = error(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -574,6 +679,81 @@ mod tests {
                 .to_bytes()
                 .to_vec(),
         )
+    }
+
+    async fn mint(app: &Arc<App>, bearer: Option<&str>, roles: Vec<Role>) -> (StatusCode, Vec<u8>) {
+        let mut req = Request::post("/v1/tokens").header("content-type", "application/json");
+        if let Some(b) = bearer {
+            req = req.header("authorization", format!("Bearer {b}"));
+        }
+        let req = req
+            .body(Body::from(
+                serde_json::to_vec(&TokenRequest { roles }).unwrap(),
+            ))
+            .unwrap();
+        let resp = router(app.clone()).oneshot(req).await.unwrap();
+        let status = resp.status();
+        let body = resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn minting_tokens_needs_the_admin_token_and_yields_working_tokens() {
+        let (app, _) = app().await;
+        // Off unless configured.
+        assert_eq!(
+            mint(&app, Some("s3cret"), vec![Role::Worker]).await.0,
+            StatusCode::NOT_FOUND
+        );
+
+        let mem = Arc::new(MemStore::new());
+        let store: Arc<dyn AllocStore> = mem.clone();
+        let mut app = App::new(
+            Allocator::new(store, "10.100.0.0/16".parse().unwrap()),
+            Authority::generate("test CA", "mesh").unwrap(),
+            time::Duration::days(30),
+        );
+        app.admin_token = Some(TokenHash::of("s3cret"));
+        let app = Arc::new(app);
+
+        assert_eq!(
+            mint(&app, None, vec![Role::Worker]).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            mint(&app, Some("nope"), vec![Role::Worker]).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            mint(&app, Some("s3cret"), vec![]).await.0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let (status, body) = mint(&app, Some("s3cret"), vec![Role::Worker]).await;
+        assert_eq!(status, StatusCode::OK);
+        let TokenResponse { token } = serde_json::from_slice(&body).unwrap();
+
+        // The token enrols a worker, once.
+        let keys = NodeKeys::generate();
+        let req = EnrollRequest {
+            csr_pem: keys.csr_pem("home-1").unwrap(),
+            token: token.clone(),
+            roles: vec![Role::Worker],
+        };
+        assert_eq!(post(&app, &req).await.0, StatusCode::OK);
+        let other = NodeKeys::generate();
+        let req = EnrollRequest {
+            csr_pem: other.csr_pem("home-2").unwrap(),
+            token,
+            roles: vec![Role::Worker],
+        };
+        assert_eq!(post(&app, &req).await.0, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -726,6 +906,7 @@ mod tests {
         let who = Gossip {
             fixed: vec![fixed.clone()],
             discover_port: Some(8443),
+            endpoints: vec![],
         };
         assert_eq!(
             who.peers(&app),
@@ -735,6 +916,7 @@ mod tests {
         let static_only = Gossip {
             fixed: vec![fixed.clone()],
             discover_port: None,
+            endpoints: vec![],
         };
         assert_eq!(static_only.peers(&app), vec![fixed]);
     }

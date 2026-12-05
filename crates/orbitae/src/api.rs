@@ -13,6 +13,19 @@ pub struct EnrollRequest {
     pub roles: Vec<Role>,
 }
 
+/// `POST /v1/tokens` (admin, `Authorization: Bearer <admin token>`): mint a
+/// one-time join token.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TokenRequest {
+    /// Roles the token allows.
+    pub roles: Vec<Role>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TokenResponse {
+    pub token: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct EnrollResponse {
     pub mesh_ip: Ipv4Addr,

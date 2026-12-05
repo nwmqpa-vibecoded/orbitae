@@ -85,6 +85,23 @@ in
         type = types.nullOr types.str;
         default = null;
       };
+      gossipEndpoints = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = ''
+          Load-balanced endpoints in front of every lighthouse (e.g. a
+          Cloudflare tunnel) to pull from too, verified against the public web
+          roots: a new lighthouse finds the others through them.
+        '';
+      };
+      adminTokenFile = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = ''
+          Root-only file holding the admin token that enables
+          `POST /v1/tokens` (mint join tokens remotely).
+        '';
+      };
       tlsCert = mkOption {
         type = types.nullOr types.str;
         default = null;
@@ -219,6 +236,14 @@ in
           "--gossip-ca"
           l.gossipCa
         ]
+        ++ lib.concatMap (e: [
+          "--gossip-endpoint"
+          e
+        ]) l.gossipEndpoints
+        ++ optionals (l.adminTokenFile != null) [
+          "--admin-token-file"
+          "%d/admin.token"
+        ]
         ++ optionals (l.tlsCert != null) [
           "--tls-cert"
           l.tlsCert
@@ -260,7 +285,8 @@ in
             LoadCredential = [
               "ca.key:${l.caKey}"
             ]
-            ++ optionals (l.tlsKey != null) [ "tls.key:${l.tlsKey}" ];
+            ++ optionals (l.tlsKey != null) [ "tls.key:${l.tlsKey}" ]
+            ++ optionals (l.adminTokenFile != null) [ "admin.token:${l.adminTokenFile}" ];
             NoNewPrivileges = true;
             ProtectSystem = "strict";
             ProtectHome = true;

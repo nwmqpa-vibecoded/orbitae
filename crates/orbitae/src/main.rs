@@ -250,10 +250,7 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(feature = "etcd")]
 async fn token_add(etcd: &[String], roles: Vec<Role>) -> anyhow::Result<()> {
     use orbitae_alloc::{AllocStore, TokenHash};
-    use std::io::Read;
-    let mut raw = [0u8; 32];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut raw)?;
-    let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    let token = lighthouse::new_token()?;
     let store = orbitae_alloc::etcd::EtcdStore::connect(etcd, None)
         .await
         .map_err(|e| anyhow::anyhow!("etcd: {e}"))?;
