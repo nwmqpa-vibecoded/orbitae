@@ -28,117 +28,171 @@ KERNEL_TEST=$(cargo test -p orbitae-wg --test kernel --no-run --message-format=j
   | grep -o '"executable":"[^"]*"' | tail -1 | cut -d'"' -f4)
 sudo -n env ORBITAE_KERNEL_TEST=1 "$KERNEL_TEST" --nocapture
 
-echo "==> end-to-end: three sites, direct paths and relay"
-# Three network namespaces play three sites; the VM's root namespace is "the
-# internet" that routes between them:
-#   orbA 10.77.1.2 ─┐
-#   orbB 10.77.2.2 ─┼─ root (router, ip_forward)
-#   orbL 10.77.3.2 ─┘   lighthouse API :18443 + lighthouse agent (relay)
-# Then the router drops A↔B traffic (two strict NATs): A and B must still
-# reach each other, relayed through L.
+echo "==> end-to-end: sites behind NATs, a public lighthouse"
+# Network namespaces; the VM's root namespace is "the internet" (a router).
+#
+#   siteA 192.168.1.2 ── natA (cone NAT, rewrites port 51898→40001) 10.77.1.2 ─┐
+#   siteB 192.168.2.2 ── natB (cone NAT, rewrites port 51899→40002) 10.77.2.2 ─┼─ root
+#   siteC 192.168.3.2 ── natC (symmetric NAT: random port per flow) 10.77.3.2 ─┤
+#   orbL  10.77.4.2 (public): lighthouse API :18443 + lighthouse agent ─────────┘
+#
+# Expected: A<->B go direct, which needs the lighthouse's WireGuard-observed
+# ports (the announced 51898/51899 are wrong outside the NATs). A<->C can't be
+# punched through a symmetric NAT: relayed by lh-1.
 cargo build --quiet --bin orbitae
 BIN=/opt/target/debug/orbitae
 WORK=$(mktemp -d -p /opt/target)
+NSS="siteA siteB siteC natA natB natC orbL"
 LH=""
 cleanup() {
   [ -n "$LH" ] && sudo -n kill "$LH" 2>/dev/null || true
-  sudo -n nft delete table inet orbtest 2>/dev/null || true
-  for ns in orbA orbB orbL; do
-    sudo -n ip link del "v$ns" 2>/dev/null || true
-    sudo -n ip netns del "$ns" 2>/dev/null || true
-  done
+  for l in vnatA vnatB vnatC vorbL; do sudo -n ip link del "$l" 2>/dev/null || true; done
+  for ns in $NSS; do sudo -n ip netns del "$ns" 2>/dev/null || true; done
 }
 trap cleanup EXIT
 cleanup
-for n in A:1 B:2 L:3; do
-  ns=orb${n%%:*}; i=${n##*:}
-  sudo -n ip netns add "$ns"
-  sudo -n ip link add "v$ns" type veth peer name eth0 netns "$ns"
-  sudo -n ip addr add "10.77.$i.1/24" dev "v$ns"
-  sudo -n ip link set "v$ns" up
-  sudo -n ip -n "$ns" addr add "10.77.$i.2/24" dev eth0
-  sudo -n ip -n "$ns" link set eth0 up
-  sudo -n ip -n "$ns" link set lo up
-  sudo -n ip -n "$ns" route add default via "10.77.$i.1"
-done
+for ns in $NSS; do sudo -n ip netns add "$ns"; sudo -n ip -n "$ns" link set lo up; done
 echo 1 | sudo -n tee /proc/sys/net/ipv4/ip_forward >/dev/null
-# The "strict NATs": no A↔B packets at all.
-sudo -n nft -f - <<'NFT'
-table inet orbtest {
-  chain block {
-    type filter hook forward priority filter; policy accept;
-    ip saddr 10.77.1.0/24 ip daddr 10.77.2.0/24 drop
-    ip saddr 10.77.2.0/24 ip daddr 10.77.1.0/24 drop
+
+uplink() { # ns i: root 10.77.i.1 <-> ns eth0 10.77.i.2
+  sudo -n ip link add "v$1" type veth peer name eth0 netns "$1"
+  sudo -n ip addr add "10.77.$2.1/24" dev "v$1"
+  sudo -n ip link set "v$1" up
+  sudo -n ip -n "$1" addr add "10.77.$2.2/24" dev eth0
+  sudo -n ip -n "$1" link set eth0 up
+  sudo -n ip -n "$1" route add default via "10.77.$2.1"
+}
+site() { # letter i udp-snat-rule
+  local nat=nat$1 site=site$1 i=$2
+  uplink "$nat" "$i"
+  sudo -n ip link add lan0 netns "$nat" type veth peer name eth0 netns "$site"
+  sudo -n ip -n "$nat" addr add "192.168.$i.1/24" dev lan0
+  sudo -n ip -n "$nat" link set lan0 up
+  sudo -n ip -n "$site" addr add "192.168.$i.2/24" dev eth0
+  sudo -n ip -n "$site" link set eth0 up
+  sudo -n ip -n "$site" route add default via "192.168.$i.1"
+  sudo -n ip netns exec "$nat" sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward'
+  # Outbound NAT, and a firewall dropping unsolicited inbound packets like a
+  # real home router. The drop matters: a dropped packet's conntrack entry is
+  # never committed. Without it, a peer's early punch packet would claim the
+  # tuple our own outbound flow to that peer needs.
+  sudo -n ip netns exec "$nat" nft -f - <<NFT
+table inet fw {
+  chain input {
+    type filter hook input priority filter; policy accept;
+    iifname "eth0" ct state new drop
+  }
+}
+table ip nat {
+  chain post {
+    type nat hook postrouting priority srcnat; policy accept;
+    oifname "eth0" meta l4proto udp $3
+    oifname "eth0" masquerade
   }
 }
 NFT
+}
+site A 1 "snat to 10.77.1.2:40001"
+site B 2 "snat to 10.77.2.2:40002"
+site C 3 "snat to 10.77.3.2:41000-41999 fully-random"
+uplink orbL 4
 
 "$BIN" ca init --out "$WORK/ca" >/dev/null
 sudo -n ip netns exec orbL "$BIN" lighthouse --listen 0.0.0.0:18443 \
   --ca-cert "$WORK/ca/ca.pem" --ca-key "$WORK/ca/ca.key" \
-  --dev-token token-l=lighthouse --dev-token token-a=worker --dev-token token-b=worker \
+  --dev-token token-l=lighthouse --dev-token token-a=worker \
+  --dev-token token-b=worker --dev-token token-c=worker \
   < /dev/null > "$WORK/lighthouse.log" 2>&1 &
 LH=$!
-for _ in $(seq 1 30); do curl -fs http://10.77.3.2:18443/readyz >/dev/null && break; sleep 0.2; done
+for _ in $(seq 1 30); do curl -fs http://10.77.4.2:18443/readyz >/dev/null && break; sleep 0.2; done
 
-E="$BIN enroll --lighthouse http://10.77.3.2:18443"
+E="$BIN enroll --lighthouse http://10.77.4.2:18443"
 $E --token token-l --name lh-1 --roles lighthouse --state-dir "$WORK/l"   # 10.100.0.1
 $E --token token-a --name site-a --state-dir "$WORK/a"                    # 10.100.0.2
 $E --token token-a --name site-a --state-dir "$WORK/a"                    # idempotent: same IP
 $E --token token-b --name site-b --state-dir "$WORK/b"                    # 10.100.0.3
+$E --token token-c --name site-c --state-dir "$WORK/c"                    # 10.100.0.4
 
 agent() { # ns state port lighthouse-url [extra args]
   local ns=$1 st=$2 port=$3 url=$4; shift 4
-  sudo -n ip netns exec "$ns" timeout 30 "$BIN" agent --state-dir "$WORK/$st" --interface orb0 \
+  sudo -n ip netns exec "$ns" timeout 45 "$BIN" agent --state-dir "$WORK/$st" --interface orb0 \
     --listen-port "$port" --tick-secs 1 --lighthouse "$url" "$@" < /dev/null > "$WORK/agent-$st.log" 2>&1 &
 }
-agent orbL l 51897 http://127.0.0.1:18443 --advertise 10.77.3.2:51897; L=$!
-agent orbA a 51898 http://10.77.3.2:18443; A=$!
-agent orbB b 51899 http://10.77.3.2:18443; B=$!
+agent orbL  l 51897 http://127.0.0.1:18443 --advertise 10.77.4.2:51897; L=$!
+agent siteA a 51898 http://10.77.4.2:18443; A=$!
+agent siteB b 51899 http://10.77.4.2:18443; B=$!
+agent siteC c 51900 http://10.77.4.2:18443; C=$!
 
+fail() {
+  echo "!!! $*"
+  sudo -n ip netns exec siteA wg show orb0 2>/dev/null || true
+  echo "--- lighthouse observations: $(curl -fs http://10.77.4.2:18443/v1/peers | grep -o '"observations":\[[^]]*\]' | tr ',' '\n' | grep -c '"' || true)"
+  tail -n 15 "$WORK"/agent-*.log
+  exit 1
+}
 wait_ping() { # ns target
-  for i in $(seq 1 20); do
+  for i in $(seq 1 25); do
     sudo -n ip netns exec "$1" ping -c1 -W1 "$2" >/dev/null 2>&1 && { echo "$i"; return 0; }
     sleep 1
   done
   return 1
 }
-fail() { echo "!!! $*"; tail -15 "$WORK"/agent-*.log; exit 1; }
+# Seconds since A last handshook with the peer whose key is $1 (0 = never).
+handshake() { sudo -n ip netns exec siteA wg show orb0 latest-handshakes | awk -v k="$1" '$1==k {print $2}'; }
+key() { # waits for the agent to bring orb0 up
+  for _ in $(seq 1 50); do
+    sudo -n ip netns exec "$1" wg show orb0 public-key 2>/dev/null && return 0
+    sleep 0.2
+  done
+  fail "no orb0 in $1"
+}
+B_KEY=$(key siteB) && C_KEY=$(key siteC) && L_KEY=$(key orbL) || exit 1
 
-T=$(wait_ping orbA 10.100.0.1) || fail "site-a cannot reach the lighthouse"
-echo "==> site-a reaches lh-1 directly after ~${T}s"
-T=$(wait_ping orbB 10.100.0.2) || fail "site-b cannot reach site-a (relay)"
-echo "==> site-b reaches site-a after ~${T}s with A<->B blocked: relayed"
-sudo -n ip netns exec orbA ping -c3 -W1 10.100.0.3 | tail -2
+T=$(wait_ping siteA 10.100.0.1) || fail "site-a cannot reach the lighthouse"
+echo "==> site-a reaches lh-1 through its NAT after ~${T}s"
+
+# A<->B: direct, via the lighthouse-observed (rewritten) ports.
+DIRECT=""
+for i in $(seq 1 30); do
+  if [ "$(handshake "$B_KEY")" != "0" ] && \
+     sudo -n ip netns exec siteA wg show orb0 allowed-ips | grep "$B_KEY" | grep -q 10.100.0.3/32; then
+    DIRECT=$i; break
+  fi
+  sleep 1
+done
+[ -n "$DIRECT" ] || fail "site-a and site-b did not go direct"
+EP=$(sudo -n ip netns exec siteA wg show orb0 endpoints | awk -v k="$B_KEY" '$1==k {print $2}')
+echo "==> site-a <-> site-b direct after ~${DIRECT}s, endpoint $EP (natB's rewritten port)"
+[ "$EP" = "10.77.2.2:40002" ] || fail "unexpected endpoint for site-b: $EP"
+sudo -n ip netns exec siteA ping -c2 -W1 10.100.0.3 | tail -1
+
+# A<->C: symmetric NAT, must be relayed.
+T=$(wait_ping siteA 10.100.0.4) || fail "site-a cannot reach site-c (relay)"
+echo "==> site-a reaches site-c (symmetric NAT) after ~${T}s"
+[ "$(handshake "$C_KEY")" = "0" ] || fail "A and C handshook directly through a symmetric NAT?"
+echo "==> no direct A<->C handshake: relayed by lh-1"
 
 echo "--- site-a: wg show orb0"
-sudo -n ip netns exec orbA wg show orb0
-# Proof it went through the relay: A and B never completed a handshake.
-B_KEY=$(sudo -n ip netns exec orbB wg show orb0 public-key)
-if sudo -n ip netns exec orbA wg show orb0 latest-handshakes | grep "$B_KEY" | awk '{exit !($2 != 0)}'; then
-  fail "A and B handshook directly: the block did not hold"
-fi
-echo "==> no direct A<->B handshake: traffic is relayed by lh-1"
+sudo -n ip netns exec siteA wg show orb0
 sudo -n ip netns exec orbL nft list table inet orbitae_relay >/dev/null || fail "relay table missing"
 echo "==> relay table present on lh-1"
 
-# A malicious site-a widens its own lighthouse peer to reach site-b's *underlay*
-# address through lh-1. lh-1 accepts the packet (source is A's /32) but must
-# not forward it out of the mesh. The agent also reverts the change next tick.
-L_KEY=$(sudo -n ip netns exec orbL wg show orb0 public-key)
-sudo -n ip netns exec orbA bash -c "
-  wg set orb0 peer $L_KEY allowed-ips 10.100.0.0/16,10.100.0.1/32,10.100.0.3/32,10.77.2.2/32
-  ip route add 10.77.2.2/32 dev orb0
-  ping -c3 -i0.2 -W1 10.77.2.2 >/dev/null 2>&1" || true
+# A malicious site-a widens its own lighthouse peer to reach natC's public
+# (underlay) address through lh-1. lh-1 accepts the packet (source is A's /32)
+# but must not forward it out of the mesh. The agent also reverts the change.
+sudo -n ip netns exec siteA bash -c "
+  wg set orb0 peer $L_KEY allowed-ips 10.100.0.0/16,10.100.0.1/32,10.100.0.4/32,10.77.3.2/32
+  ip route add 10.77.3.2/32 dev orb0
+  ping -c3 -i0.2 -W1 10.77.3.2 >/dev/null 2>&1" || true
 DROPS=$(sudo -n ip netns exec orbL nft list table inet orbitae_relay | grep 'mesh -> elsewhere' | grep -o 'packets [0-9]*' | cut -d' ' -f2)
 [ "${DROPS:-0}" -gt 0 ] || fail "lh-1 did not drop mesh -> underlay forwarding"
 echo "==> lh-1 refused to forward mesh -> underlay ($DROPS packets dropped)"
-sudo -n ip netns exec orbA ip route del 10.77.2.2/32 dev orb0 2>/dev/null || true
+sudo -n ip netns exec siteA ip route del 10.77.3.2/32 dev orb0 2>/dev/null || true
 sleep 2
-sudo -n ip netns exec orbA wg show orb0 allowed-ips | grep -q 10.77.2.2 && fail "agent did not revert tampered allowed-ips"
+sudo -n ip netns exec siteA wg show orb0 allowed-ips | grep -q 10.77.3.2 && fail "agent did not revert tampered allowed-ips"
 echo "==> site-a agent reverted the tampered peer"
 
-wait "$A" "$B" "$L" || true
+wait "$A" "$B" "$C" "$L" || true
 if sudo -n ip netns exec orbL nft list table inet orbitae_relay >/dev/null 2>&1; then
   fail "relay table left behind after SIGTERM"
 fi

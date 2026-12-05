@@ -145,3 +145,95 @@ fn registry_keeps_newest_seq_and_expires() {
     assert_eq!(reg.expire(now() + 61), 1);
     assert!(reg.is_empty());
 }
+
+mod observations {
+    use super::*;
+    use orbitae_core::{Observation, ObservationSet, SignedObservation};
+
+    fn observe(lh: &Node, subject: &Node, ep: &str, at: i64) -> SignedObservation {
+        let obs = Observation {
+            observer: lh.cert.name.clone(),
+            subject: subject.keys.wg_public(),
+            endpoint: ep.parse().unwrap(),
+            observed_at: at,
+            ttl_secs: 120,
+        };
+        SignedObservation::sign(&lh.keys, &lh.cert, &obs).unwrap()
+    }
+
+    #[test]
+    fn only_lighthouses_may_observe_and_newest_wins() {
+        let ca = Authority::generate("CA", "mesh").unwrap();
+        let lh = enrol(&ca, "lh-1", [10, 100, 0, 1], vec![Role::Lighthouse]);
+        let lh2 = enrol(&ca, "lh-2", [10, 100, 0, 3], vec![Role::Lighthouse]);
+        let node = enrol(&ca, "home", [10, 100, 0, 2], vec![Role::Worker]);
+        let t = now();
+
+        let mut set = ObservationSet::default();
+        assert!(
+            set.merge(
+                observe(&lh, &node, "198.51.100.7:40001", t - 10),
+                ca.cert_pem(),
+                t
+            )
+            .unwrap()
+        );
+        // Older from the same observer: ignored. Newer: replaces.
+        assert!(
+            !set.merge(
+                observe(&lh, &node, "198.51.100.7:1", t - 20),
+                ca.cert_pem(),
+                t
+            )
+            .unwrap()
+        );
+        assert!(
+            set.merge(
+                observe(&lh, &node, "198.51.100.7:40002", t - 5),
+                ca.cert_pem(),
+                t
+            )
+            .unwrap()
+        );
+        // Another lighthouse's (older) view is kept alongside, ordered after.
+        assert!(
+            set.merge(
+                observe(&lh2, &node, "198.51.100.7:40001", t - 8),
+                ca.cert_pem(),
+                t
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            set.endpoints_of(&node.keys.wg_public()),
+            vec![
+                "198.51.100.7:40002".parse().unwrap(),
+                "198.51.100.7:40001".parse().unwrap()
+            ]
+        );
+
+        // A worker can't vouch for anyone's address.
+        let forged = observe(&node, &lh, "203.0.113.66:1", t);
+        assert!(set.merge(forged, ca.cert_pem(), t).is_err());
+
+        // Expiry.
+        set.expire(t + 200);
+        assert!(set.is_empty());
+    }
+
+    #[test]
+    fn observer_must_be_the_signer() {
+        let ca = Authority::generate("CA", "mesh").unwrap();
+        let lh = enrol(&ca, "lh-1", [10, 100, 0, 1], vec![Role::Lighthouse]);
+        let node = enrol(&ca, "home", [10, 100, 0, 2], vec![Role::Worker]);
+        let obs = Observation {
+            observer: "lh-2".into(),
+            subject: node.keys.wg_public(),
+            endpoint: "198.51.100.7:40001".parse().unwrap(),
+            observed_at: now(),
+            ttl_secs: 120,
+        };
+        let rec = SignedObservation::sign(&lh.keys, &lh.cert, &obs).unwrap();
+        assert!(rec.verify(ca.cert_pem(), now()).is_err());
+    }
+}

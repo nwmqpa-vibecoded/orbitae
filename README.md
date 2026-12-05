@@ -16,6 +16,7 @@ Node identity comes from certificates alone: there are no hardcoded IPs.
   - IPs are never reused.
   - In the minority it returns `503` with `Retry-After`.
 - **Announcements.** Nodes sign "where I am" records. Lighthouses relay them without being trusted: the highest `seq` wins, records expire, and no consensus is needed.
+- **Observations.** Lighthouses sign the endpoint their WireGuard sees for each node (its real NAT mapping); only `lighthouse`-role certs may.
 - **Paths.** Each peer is punched first, then goes Direct (the kernel roams the endpoint) or Relayed (sticky relay, backoff, rotating candidate endpoints).
   The WireGuard planner never puts an identical prefix on two peers.
 
@@ -36,7 +37,7 @@ direnv allow        # or: devenv shell
 devenv up           # local single-member etcd
 check-all           # fmt + clippy + tests
 cargo test -p orbitae-alloc --features etcd   # with ORBITAE_ETCD set (devenv sets it)
-vm-test             # Kiri VM: kernel WireGuard test + three-site mesh (netns): direct, relayed, isolation
+vm-test             # Kiri VM: kernel WireGuard test + sites behind cone/symmetric NATs: direct, relayed, isolation
 ```
 
 ## Roadmap / TODO
@@ -50,10 +51,14 @@ vm-test             # Kiri VM: kernel WireGuard test + three-site mesh (netns): 
    - Lighthouse-role agents run as relays (hub mode).
      Every node is peered on its /32, and the kernel forwards `wg0`→`wg0`.
      An nftables table (`inet orbitae_relay`) confines forwarding to the mesh and is removed on stop.
-   - Missing: WireGuard-observed endpoints (the real NAT port, for NATs that rewrite ports).
+   - Lighthouse agents sign and publish where their `wg0` sees each node (`/v1/observations`): the real NAT mapping, port included.
+     Nodes punch those endpoints first, then HTTP source IP + `wg_port`, then advertised endpoints.
+     A new top candidate that hasn't been tried is punched immediately, without waiting out the backoff.
+     Cone NATs that rewrite ports go direct; symmetric NATs fall back to the relay.
 5. Later: openraft store, UDP-forwarding relay.
 
 Also open:
+- several lighthouses: a node behind symmetric NAT is seen at a different port by each; the punch rotates through them, but only relaying works there
 - relay next to other firewalls: a `drop` forward policy elsewhere (Docker, `FORWARD DROP`) still applies;
   a lighthouse that is also a Kubernetes node must allow `wg0` <-> pod network (`--relay-allow`)
 - TLS + rate limiting on the lighthouse

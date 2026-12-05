@@ -14,6 +14,7 @@ pub mod cert;
 pub mod csr;
 pub mod ext;
 pub mod identity;
+pub mod observation;
 pub mod record;
 pub mod registry;
 
@@ -21,6 +22,7 @@ pub use ca::{Authority, IssueRequest};
 pub use cert::{NodeCert, Role};
 pub use csr::{CsrInfo, IdentityId};
 pub use identity::NodeKeys;
+pub use observation::{Observation, ObservationSet, SignedObservation};
 pub use record::{Announcement, SignedAnnouncement};
 pub use registry::Registry;
 

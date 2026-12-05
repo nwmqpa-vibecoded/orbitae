@@ -53,15 +53,40 @@ pub struct PeerRecord {
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct PeersResponse {
     pub peers: Vec<PeerRecord>,
+    /// base64(postcard(SignedObservation)): lighthouse-signed, WireGuard-level
+    /// observed endpoints (the real NAT mapping).
+    #[serde(default)]
+    pub observations: Vec<String>,
+}
+
+/// Lighthouse agent → lighthouse API: what its `wg0` sees.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct ObservationsRequest {
+    pub records: Vec<String>,
+}
+
+fn b64(bytes: Vec<u8>) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn unb64(s: &str) -> anyhow::Result<Vec<u8>> {
+    use base64::Engine;
+    Ok(base64::engine::general_purpose::STANDARD.decode(s)?)
 }
 
 pub fn encode_record(rec: &orbitae_core::SignedAnnouncement) -> String {
-    use base64::Engine;
-    base64::engine::general_purpose::STANDARD.encode(rec.to_bytes())
+    b64(rec.to_bytes())
 }
 
 pub fn decode_record(s: &str) -> anyhow::Result<orbitae_core::SignedAnnouncement> {
-    use base64::Engine;
-    let bytes = base64::engine::general_purpose::STANDARD.decode(s)?;
-    Ok(orbitae_core::SignedAnnouncement::from_bytes(&bytes)?)
+    Ok(orbitae_core::SignedAnnouncement::from_bytes(&unb64(s)?)?)
+}
+
+pub fn encode_observation(rec: &orbitae_core::SignedObservation) -> String {
+    b64(rec.to_bytes())
+}
+
+pub fn decode_observation(s: &str) -> anyhow::Result<orbitae_core::SignedObservation> {
+    Ok(orbitae_core::SignedObservation::from_bytes(&unb64(s)?)?)
 }

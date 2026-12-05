@@ -8,9 +8,9 @@
 //!    have until it expires, so the data plane survives a lighthouse outage;
 //! 3. registry → [`Remote`]s → [`PathTable`] → [`orbitae_wg::plan`] → backend.
 //!
-//! TODO (next milestones, see README):
-//! - lighthouses: use the WireGuard-observed endpoint (real NAT port) rather
-//!   than HTTP source IP + announced port
+//! Lighthouse agents (hub mode) also publish, signed, the endpoint their
+//! kernel sees each node's WireGuard packets come from: the node's real NAT
+//! mapping, port included. Nodes try those first when punching.
 //! - relay forwarding on lighthouses (ip_forward + firewall)
 //! - sd-notify READY once wg0 is up with a valid certificate
 
@@ -20,11 +20,23 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ipnet::Ipv4Net;
-use orbitae_core::{Announcement, NodeCert, NodeKeys, Registry, Role, SignedAnnouncement};
+use orbitae_core::{
+    Announcement, NodeCert, NodeKeys, Observation, ObservationSet, Registry, Role,
+    SignedAnnouncement, SignedObservation,
+};
 use orbitae_nat::{Config, PathTable, Remote};
 use orbitae_wg::{Backend, FakeBackend, Peer, PeerStats, PublicKey};
 
-use crate::api::{AnnounceRequest, PeersResponse, decode_record, encode_record};
+use crate::api::{
+    AnnounceRequest, ObservationsRequest, PeersResponse, decode_observation, decode_record,
+    encode_observation, encode_record,
+};
+
+/// Observations live this long; hubs republish every third of it, or at once
+/// when an endpoint changes.
+const OBSERVATION_TTL: u32 = 120;
+/// Only report endpoints proven by a handshake this recent.
+const OBSERVATION_FRESH_SECS: u64 = 180;
 use crate::state::NodeState;
 
 #[derive(clap::Args)]
@@ -123,6 +135,9 @@ async fn control_loop(
 ) -> anyhow::Result<()> {
     let mut registry = Registry::new();
     let mut observed: HashMap<String, IpAddr> = HashMap::new();
+    let mut seen = ObservationSet::default();
+    let mut published: BTreeMap<PublicKey, SocketAddr> = BTreeMap::new();
+    let mut next_publish = 0i64;
     let mut next_announce = 0i64;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
@@ -148,16 +163,39 @@ async fn control_loop(
             next_announce = unix + i64::from(args.announce_ttl / 3).max(1);
         }
         for base in &args.lighthouses {
-            fetch(&client, base, ca_pem, unix, &mut registry, &mut observed).await;
+            fetch(
+                &client,
+                base,
+                ca_pem,
+                unix,
+                &mut registry,
+                &mut observed,
+                &mut seen,
+            )
+            .await;
         }
         registry.expire(unix);
+        seen.expire(unix);
         observed.retain(|node, _| registry.get(node).is_some());
-        let remotes = remotes(&registry, &observed, &cert.name);
+        let remotes = remotes(&registry, &observed, &seen, &cert.name);
         let current = backend.peers()?;
         let stats: BTreeMap<PublicKey, PeerStats> = current
             .iter()
             .map(|(p, s)| (p.public_key, s.clone()))
             .collect();
+
+        if paths.is_hub() {
+            let now_seen = observed_endpoints(&stats);
+            if now_seen != published || unix >= next_publish {
+                let recs = now_seen
+                    .iter()
+                    .map(|(k, ep)| sign_observation(keys, cert, *k, *ep, unix))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                publish(&client, &args.lighthouses, &recs).await;
+                published = now_seen;
+                next_publish = unix + i64::from(OBSERVATION_TTL / 3);
+            }
+        }
         let peers: Vec<Peer> = current.into_iter().map(|(p, _)| p).collect();
 
         let now = time::OffsetDateTime::now_utc().unix_timestamp() as u64;
@@ -190,6 +228,58 @@ fn sign_announcement(
     Ok(SignedAnnouncement::sign(keys, cert, &ann)?)
 }
 
+/// Endpoints the kernel learned from recent authenticated handshakes.
+fn observed_endpoints(stats: &BTreeMap<PublicKey, PeerStats>) -> BTreeMap<PublicKey, SocketAddr> {
+    stats
+        .iter()
+        .filter(|(_, s)| {
+            s.handshake_age_secs
+                .is_some_and(|a| a < OBSERVATION_FRESH_SECS)
+        })
+        .filter_map(|(k, s)| s.observed_endpoint.map(|ep| (*k, ep)))
+        .collect()
+}
+
+fn sign_observation(
+    keys: &NodeKeys,
+    cert: &NodeCert,
+    subject: PublicKey,
+    endpoint: SocketAddr,
+    now: i64,
+) -> anyhow::Result<SignedObservation> {
+    let obs = Observation {
+        observer: cert.name.clone(),
+        subject,
+        endpoint,
+        observed_at: now,
+        ttl_secs: OBSERVATION_TTL,
+    };
+    Ok(SignedObservation::sign(keys, cert, &obs)?)
+}
+
+async fn publish(client: &reqwest::Client, lighthouses: &[String], recs: &[SignedObservation]) {
+    if recs.is_empty() {
+        return;
+    }
+    let body = ObservationsRequest {
+        records: recs.iter().map(encode_observation).collect(),
+    };
+    for base in lighthouses {
+        let url = format!("{}/v1/observations", base.trim_end_matches('/'));
+        match client.post(&url).json(&body).send().await {
+            Ok(r) if r.status().is_success() => {
+                tracing::debug!(lighthouse = %base, n = recs.len(), "published observations")
+            }
+            Ok(r) => {
+                tracing::warn!(lighthouse = %base, status = %r.status(), "observations refused")
+            }
+            Err(e) => {
+                tracing::warn!(lighthouse = %base, error = %e, "publishing observations failed")
+            }
+        }
+    }
+}
+
 async fn announce(client: &reqwest::Client, lighthouses: &[String], rec: &SignedAnnouncement) {
     let body = AnnounceRequest {
         record: encode_record(rec),
@@ -213,6 +303,7 @@ async fn fetch(
     now: i64,
     registry: &mut Registry,
     observed: &mut HashMap<String, IpAddr>,
+    seen: &mut ObservationSet,
 ) {
     let url = format!("{}/v1/peers", base.trim_end_matches('/'));
     let table = match client.get(&url).send().await {
@@ -247,13 +338,25 @@ async fn fetch(
             Err(e) => tracing::warn!(lighthouse = %base, error = %e, "dropping invalid record"),
         }
     }
+    for o in table.observations {
+        // Verified inside: only lighthouse-signed observations are kept.
+        let merged = decode_observation(&o)
+            .and_then(|rec| seen.merge(rec, ca_pem, now).map_err(anyhow::Error::from));
+        if let Err(e) = merged {
+            tracing::warn!(lighthouse = %base, error = %e, "dropping invalid observation");
+        }
+    }
 }
 
-/// Registry entries → path-selection input. Candidate order: the address a
-/// lighthouse saw (works through port-preserving NATs), then announced ones.
+/// Registry entries → path-selection input. Candidate order:
+/// 1. where lighthouses' WireGuard sees the node (real NAT mapping, newest first);
+/// 2. the lighthouse API's HTTP source IP + announced WireGuard port
+///    (right for port-preserving NATs, before any observation exists);
+/// 3. self-announced endpoints (LAN, configured public address).
 pub(crate) fn remotes(
     registry: &Registry,
     observed: &HashMap<String, IpAddr>,
+    seen: &ObservationSet,
     me: &str,
 ) -> Vec<Remote> {
     let mut out: Vec<Remote> = registry
@@ -261,11 +364,11 @@ pub(crate) fn remotes(
         .filter(|e| e.announcement.node != me)
         .map(|e| {
             let ann = &e.announcement;
-            let mut endpoints = Vec::new();
-            if let Some(ip) = observed.get(&ann.node) {
-                endpoints.push(SocketAddr::new(*ip, ann.wg_port));
-            }
-            for ep in &ann.endpoints {
+            let mut endpoints = seen.endpoints_of(&e.cert.wg_pubkey);
+            let http = observed
+                .get(&ann.node)
+                .map(|ip| SocketAddr::new(*ip, ann.wg_port));
+            for ep in http.iter().chain(&ann.endpoints) {
                 if !endpoints.contains(ep) {
                     endpoints.push(*ep);
                 }

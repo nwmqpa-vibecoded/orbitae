@@ -5,7 +5,8 @@
 //! load balancer keeps minority lighthouses out of rotation.
 //!
 //! `POST /v1/announce` / `GET /v1/peers`: the soft-state registry of signed
-//! records. Works without quorum (it is not consensus): each lighthouse merges
+//! records. `POST /v1/observations`: endpoints this lighthouse's own `wg0`
+//! sees nodes at (signed by its agent, served alongside the records). Works without quorum (it is not consensus): each lighthouse merges
 //! verified records, and lighthouses pull each other's tables (`--gossip`), so
 //! one behind a load balancer still ends up with every record.
 //!
@@ -27,11 +28,15 @@ use axum::{Json, Router};
 use ipnet::Ipv4Net;
 use orbitae_alloc::{AllocError, AllocStore, Allocator, TokenHash};
 use orbitae_core::registry::Outcome;
-use orbitae_core::{Authority, CsrInfo, IssueRequest, Registry, Role, SignedAnnouncement};
+use orbitae_core::{
+    Authority, CsrInfo, IssueRequest, ObservationSet, Registry, Role, SignedAnnouncement,
+    SignedObservation,
+};
 
 use crate::api::{
-    AnnounceRequest, AnnounceResponse, EnrollRequest, EnrollResponse, ErrorBody, PeerRecord,
-    PeersResponse, decode_record, encode_record,
+    AnnounceRequest, AnnounceResponse, EnrollRequest, EnrollResponse, ErrorBody,
+    ObservationsRequest, PeerRecord, PeersResponse, decode_observation, decode_record,
+    encode_observation, encode_record,
 };
 
 #[derive(clap::Args)]
@@ -76,6 +81,8 @@ pub struct RegistryState {
     pub records: Registry,
     /// Node name → source IP its announcement arrived from (unsigned hint).
     pub observed: HashMap<String, IpAddr>,
+    /// Lighthouse-signed WireGuard observations (ours and gossiped).
+    pub observations: ObservationSet,
 }
 
 impl App {
@@ -109,13 +116,26 @@ impl App {
         Ok(outcome)
     }
 
+    /// Verify and keep a lighthouse-signed observation.
+    pub fn ingest_observation(&self, rec: SignedObservation) -> orbitae_core::Result<bool> {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let mut reg = self.registry.lock().unwrap();
+        reg.observations.merge(rec, self.ca.cert_pem(), now)
+    }
+
     pub fn snapshot(&self) -> PeersResponse {
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let mut reg = self.registry.lock().unwrap();
         reg.records.expire(now);
-        let RegistryState { records, observed } = &mut *reg;
+        reg.observations.expire(now);
+        let RegistryState {
+            records,
+            observed,
+            observations,
+        } = &mut *reg;
         observed.retain(|node, _| records.get(node).is_some());
         PeersResponse {
+            observations: observations.signed().map(encode_observation).collect(),
             peers: records
                 .iter()
                 .map(|e| PeerRecord {
@@ -132,6 +152,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/enroll", post(enroll))
         .route("/v1/announce", post(announce))
         .route("/v1/peers", get(peers))
+        .route("/v1/observations", post(observations))
         .route("/readyz", get(readyz))
         .with_state(app)
 }
@@ -210,6 +231,11 @@ async fn gossip(app: Arc<App>, peers: Vec<String>, every: Duration) {
                     for p in table.peers {
                         if let Ok(rec) = decode_record(&p.record) {
                             let _ = app.ingest(rec, p.observed_ip);
+                        }
+                    }
+                    for o in table.observations {
+                        if let Ok(rec) = decode_observation(&o) {
+                            let _ = app.ingest_observation(rec);
                         }
                     }
                 }
@@ -311,6 +337,24 @@ async fn announce(
         Ok(_) => Json(AnnounceResponse { observed: from }).into_response(),
         Err(e) => error(StatusCode::FORBIDDEN, format!("rejected: {e}")),
     }
+}
+
+/// Anyone may post, but only lighthouse-signed observations are accepted:
+/// verification, not the caller, decides.
+async fn observations(
+    State(app): State<Arc<App>>,
+    Json(req): Json<ObservationsRequest>,
+) -> Response {
+    for r in &req.records {
+        let rec = match decode_observation(r) {
+            Ok(r) => r,
+            Err(e) => return error(StatusCode::BAD_REQUEST, format!("bad observation: {e}")),
+        };
+        if let Err(e) = app.ingest_observation(rec) {
+            return error(StatusCode::FORBIDDEN, format!("rejected: {e}"));
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn peers(State(app): State<Arc<App>>) -> Json<PeersResponse> {
@@ -561,7 +605,7 @@ mod tests {
             .unwrap();
         let observed = HashMap::from([("home-1".to_owned(), "203.0.113.9".parse().unwrap())]);
 
-        let remotes = crate::agent::remotes(&reg, &observed, "lh-1");
+        let remotes = crate::agent::remotes(&reg, &observed, &ObservationSet::default(), "lh-1");
         assert_eq!(remotes.len(), 1, "never ourselves");
         let r = &remotes[0];
         assert_eq!(r.mesh_ip, c1.mesh_ip);
@@ -574,7 +618,87 @@ mod tests {
             ],
             "observed first, then announced"
         );
-        assert!(crate::agent::remotes(&reg, &observed, "home-1")[0].is_lighthouse);
+        assert!(
+            crate::agent::remotes(&reg, &observed, &ObservationSet::default(), "home-1")[0]
+                .is_lighthouse
+        );
+    }
+
+    fn observation(
+        lh_keys: &NodeKeys,
+        lh: &NodeCert,
+        subject: &NodeCert,
+        ep: &str,
+    ) -> SignedObservation {
+        let obs = orbitae_core::Observation {
+            observer: lh.name.clone(),
+            subject: subject.wg_pubkey,
+            endpoint: ep.parse().unwrap(),
+            observed_at: now(),
+            ttl_secs: 120,
+        };
+        SignedObservation::sign(lh_keys, lh, &obs).unwrap()
+    }
+
+    async fn post_observations(app: &Arc<App>, recs: &[SignedObservation]) -> StatusCode {
+        let body = ObservationsRequest {
+            records: recs.iter().map(encode_observation).collect(),
+        };
+        let req = Request::post("/v1/observations")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        router(app.clone()).oneshot(req).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn lighthouse_observations_are_served_and_preferred() {
+        let (app, _) = app().await;
+        let (lk, lh) = enrolled(&app, "lh-1", "t-lh", vec![Role::Lighthouse]).await;
+        let (hk, home) = enrolled(&app, "home-1", "t-home", vec![Role::Worker]).await;
+        let from: SocketAddr = "203.0.113.9:40000".parse().unwrap();
+        send_announce(&app, &signed(&hk, &home, 1), from).await;
+
+        // The NAT rewrote home-1's WireGuard port 51830 to 61001.
+        let obs = observation(&lk, &lh, &home, "203.0.113.9:61001");
+        assert_eq!(
+            post_observations(&app, &[obs]).await,
+            StatusCode::NO_CONTENT
+        );
+
+        // A worker can't vouch for addresses.
+        let forged = observation(&hk, &home, &lh, "198.51.100.66:1");
+        assert_eq!(
+            post_observations(&app, &[forged]).await,
+            StatusCode::FORBIDDEN
+        );
+
+        let table = get_peers(&app).await;
+        assert_eq!(table.observations.len(), 1);
+
+        // What a node does with the table.
+        let mut reg = Registry::new();
+        let mut seen = ObservationSet::default();
+        let mut observed = HashMap::new();
+        for p in &table.peers {
+            let rec = decode_record(&p.record).unwrap();
+            let (_, ann) = rec.verify(app.ca.cert_pem(), now()).unwrap();
+            observed.insert(ann.node, p.observed_ip.unwrap());
+            reg.merge(rec, app.ca.cert_pem(), now()).unwrap();
+        }
+        for o in &table.observations {
+            seen.merge(decode_observation(o).unwrap(), app.ca.cert_pem(), now())
+                .unwrap();
+        }
+        let remotes = crate::agent::remotes(&reg, &observed, &seen, "other");
+        assert_eq!(
+            remotes[0].endpoints,
+            vec![
+                "203.0.113.9:61001".parse().unwrap(), // WireGuard-observed (real NAT port)
+                "203.0.113.9:51830".parse().unwrap(), // HTTP source IP + announced port
+                "192.168.1.10:51830".parse().unwrap(), // announced
+            ]
+        );
     }
 
     #[test]

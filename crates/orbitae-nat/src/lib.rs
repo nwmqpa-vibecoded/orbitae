@@ -93,6 +93,11 @@ pub struct PathTable {
     relay: Option<PublicKey>,
     /// Lighthouse: hold a direct /32 to every node, never use a relay.
     hub: bool,
+    /// Endpoints punched per remote since its last direct path. A new top
+    /// candidate that isn't in here is punched at once instead of waiting out
+    /// the backoff (typical: a lighthouse observation arrives after the first
+    /// punch used a guess).
+    tried: BTreeMap<PublicKey, BTreeSet<SocketAddr>>,
 }
 
 impl PathTable {
@@ -104,6 +109,7 @@ impl PathTable {
             states: BTreeMap::new(),
             relay: None,
             hub: false,
+            tried: BTreeMap::new(),
         }
     }
 
@@ -156,9 +162,22 @@ impl PathTable {
 
         let known: BTreeSet<PublicKey> = remotes.iter().map(|r| r.public_key).collect();
         self.states.retain(|k, _| known.contains(k));
+        self.tried.retain(|k, _| known.contains(k));
 
         for r in remotes.iter().filter(|r| !r.is_lighthouse) {
-            let next = self.step(now, r, stats);
+            let next = self.punch_new_candidate(now, r, self.step(now, r, stats));
+            match &next {
+                PathState::Punching { endpoint, .. } => {
+                    self.tried
+                        .entry(r.public_key)
+                        .or_default()
+                        .insert(*endpoint);
+                }
+                PathState::Direct { .. } => {
+                    self.tried.remove(&r.public_key);
+                }
+                PathState::Relayed { .. } => {}
+            }
             if self.states.get(&r.public_key) != Some(&next) {
                 tracing::debug!(peer = %r.mesh_ip, ?next, "path change");
             }
@@ -188,6 +207,32 @@ impl PathTable {
                 (age, r.public_key)
             })
             .map(|r| r.public_key);
+    }
+
+    /// Not direct, and the best candidate has never been tried: try it now.
+    fn punch_new_candidate(&self, now: u64, r: &Remote, next: PathState) -> PathState {
+        let Some(top) = r.endpoints.first().copied() else {
+            return next;
+        };
+        let untried = !self
+            .tried
+            .get(&r.public_key)
+            .is_some_and(|t| t.contains(&top));
+        match next {
+            PathState::Punching {
+                endpoint, failures, ..
+            } if endpoint != top && untried => PathState::Punching {
+                endpoint: top,
+                started: now,
+                failures,
+            },
+            PathState::Relayed { failures, .. } if untried => PathState::Punching {
+                endpoint: top,
+                started: now,
+                failures,
+            },
+            other => other,
+        }
     }
 
     fn step(&self, now: u64, r: &Remote, stats: &BTreeMap<PublicKey, PeerStats>) -> PathState {
@@ -479,7 +524,15 @@ mod tests {
         t.tick(0, &r, &stats(&[LH1]));
         t.tick(1, &r, &stats(&[LH1, HOME]));
         assert!(matches!(t.state(&HOME), Some(PathState::Direct { .. })));
-        t.tick(500, &r, &stats(&[LH1]));
+        // Stale: traffic goes back to the relay at once. The path is
+        // re-punched one time straight away (the NAT mapping may simply have
+        // been renewed); punching never carries traffic.
+        let peers = t.tick(500, &r, &stats(&[LH1]));
+        assert!(matches!(t.state(&HOME), Some(PathState::Punching { .. })));
+        assert!(peer(&peers, LH1).allowed_ips.contains(&home_ip()));
+        assert!(peer(&peers, HOME).allowed_ips.is_empty());
+        // That fails too: relayed, with backoff.
+        t.tick(516, &r, &stats(&[LH1]));
         assert!(matches!(t.state(&HOME), Some(PathState::Relayed { .. })));
     }
 
@@ -522,5 +575,51 @@ mod tests {
         assert!(lh2.endpoint.is_some());
         assert_eq!(t.relay(), None);
         orbitae_wg::plan(&[], &peers).expect("never the same prefix on two peers");
+    }
+
+    #[test]
+    fn new_top_candidate_is_punched_at_once() {
+        let mut t = table();
+        // First guess: HTTP source IP + announced port (wrong under port-rewriting NAT).
+        let guess = "198.51.100.9:51830";
+        t.tick(0, &remotes(&[guess]), &stats(&[LH1]));
+        t.tick(16, &remotes(&[guess]), &stats(&[LH1]));
+        assert!(matches!(t.state(&HOME), Some(PathState::Relayed { .. })));
+
+        // A lighthouse observation shows up: the real mapping, ranked first.
+        let real = "198.51.100.9:61001";
+        t.tick(17, &remotes(&[real, guess]), &stats(&[LH1]));
+        assert_eq!(
+            t.state(&HOME),
+            Some(&PathState::Punching {
+                endpoint: real.parse().unwrap(),
+                started: 17,
+                failures: 0
+            }),
+            "no 60s backoff for a candidate we never tried"
+        );
+
+        // It fails too: back to relayed, and the same candidate is not
+        // re-punched until the backoff expires.
+        t.tick(33, &remotes(&[real, guess]), &stats(&[LH1]));
+        assert!(matches!(t.state(&HOME), Some(PathState::Relayed { .. })));
+        t.tick(34, &remotes(&[real, guess]), &stats(&[LH1]));
+        assert!(matches!(t.state(&HOME), Some(PathState::Relayed { .. })));
+    }
+
+    #[test]
+    fn better_candidate_replaces_an_ongoing_punch() {
+        let mut t = table();
+        t.tick(0, &remotes(&["198.51.100.9:51830"]), &stats(&[LH1]));
+        let real = "198.51.100.9:61001";
+        t.tick(3, &remotes(&[real, "198.51.100.9:51830"]), &stats(&[LH1]));
+        assert_eq!(
+            t.state(&HOME),
+            Some(&PathState::Punching {
+                endpoint: real.parse().unwrap(),
+                started: 3,
+                failures: 0
+            })
+        );
     }
 }
