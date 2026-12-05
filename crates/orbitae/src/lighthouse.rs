@@ -77,6 +77,13 @@ pub struct Args {
     gossip: Vec<String>,
     #[arg(long, default_value_t = 10)]
     gossip_secs: u64,
+    /// Also gossip with every lighthouse found in the registry, over the
+    /// mesh (`https://<mesh-ip>:<gossip-port>`): no static list of peers.
+    /// Their TLS certificates must name their mesh IP.
+    #[arg(long)]
+    gossip_discover: bool,
+    #[arg(long, default_value_t = 8443)]
+    gossip_port: u16,
     /// CA for other lighthouses' TLS certificates when gossiping (default:
     /// public web roots).
     #[arg(long)]
@@ -228,7 +235,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     );
     app.trusted_proxies = args.trusted_proxies.clone();
     let app = Arc::new(app);
-    if !args.gossip.is_empty() {
+    if !args.gossip.is_empty() || args.gossip_discover {
         let ca = args
             .gossip_ca
             .as_deref()
@@ -238,7 +245,10 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         tokio::spawn(gossip(
             app.clone(),
             client,
-            args.gossip.clone(),
+            Gossip {
+                fixed: args.gossip.clone(),
+                discover_port: args.gossip_discover.then_some(args.gossip_port),
+            },
             Duration::from_secs(args.gossip_secs),
         ));
     }
@@ -266,13 +276,39 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whom to gossip with: a fixed list, plus (if set) every lighthouse in the
+/// registry at its mesh IP on this port.
+struct Gossip {
+    fixed: Vec<String>,
+    discover_port: Option<u16>,
+}
+
+impl Gossip {
+    fn peers(&self, app: &App) -> Vec<String> {
+        let mut peers = self.fixed.clone();
+        if let Some(port) = self.discover_port {
+            let reg = app.registry.lock().unwrap();
+            for e in reg.records.iter() {
+                if e.cert.has_role(Role::Lighthouse) {
+                    // Ourselves included: a harmless no-op merge.
+                    let url = format!("https://{}:{port}", e.cert.mesh_ip);
+                    if !peers.contains(&url) {
+                        peers.push(url);
+                    }
+                }
+            }
+        }
+        peers
+    }
+}
+
 /// Pull every other lighthouse's table and merge it. Records are
 /// self-authenticating, so a peer lighthouse can't inject anything forged.
-async fn gossip(app: Arc<App>, client: reqwest::Client, peers: Vec<String>, every: Duration) {
+async fn gossip(app: Arc<App>, client: reqwest::Client, who: Gossip, every: Duration) {
     let mut ticker = tokio::time::interval(every);
     loop {
         ticker.tick().await;
-        for base in &peers {
+        for base in &who.peers(&app) {
             let url = format!("{}/v1/peers", base.trim_end_matches('/'));
             let resp = match client.get(&url).send().await {
                 Ok(r) => r.json::<PeersResponse>().await,
@@ -669,6 +705,38 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn discovered_gossip_targets_registered_lighthouses_on_the_mesh() {
+        let (app, _) = app().await;
+        let from: SocketAddr = "203.0.113.9:40000".parse().unwrap();
+        let (k1, lh) = enrolled(&app, "lh-a", "t-lh", vec![Role::Lighthouse]).await;
+        let (k2, wk) = enrolled(&app, "home-1", "t-wk", vec![Role::Worker]).await;
+        assert_eq!(
+            send_announce(&app, &signed(&k1, &lh, 1), from).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send_announce(&app, &signed(&k2, &wk, 1), from).await,
+            StatusCode::OK
+        );
+
+        let fixed = "https://lh.example:8443".to_owned();
+        let who = Gossip {
+            fixed: vec![fixed.clone()],
+            discover_port: Some(8443),
+        };
+        assert_eq!(
+            who.peers(&app),
+            vec![fixed.clone(), format!("https://{}:8443", lh.mesh_ip)],
+            "lighthouses only, never workers"
+        );
+        let static_only = Gossip {
+            fixed: vec![fixed.clone()],
+            discover_port: None,
+        };
+        assert_eq!(static_only.peers(&app), vec![fixed]);
     }
 
     #[tokio::test]

@@ -41,6 +41,12 @@
         ];
         nixpkgs.overlays = [ self.overlays.default ];
       };
+      # The mesh alone (services.orbitae), for fleets that bring their own
+      # Kubernetes module.
+      nixosModules.mesh = {
+        imports = [ ./nix/module.nix ];
+        nixpkgs.overlays = [ self.overlays.default ];
+      };
 
       # The Hetzner lighthouses (deploy/). `deploy/deploy.sh install <name>`.
       nixosConfigurations =

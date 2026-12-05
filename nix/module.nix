@@ -72,6 +72,15 @@ in
         default = [ ];
         description = "Other lighthouses' API URLs.";
       };
+      gossipDiscover = mkOption {
+        type = types.bool;
+        default = false;
+        description = ''
+          Also gossip with every lighthouse in the registry, at its mesh IP
+          (`https://<mesh-ip>:<port of listen>`): no static peer list. Their
+          TLS certificates must name their mesh IP.
+        '';
+      };
       gossipCa = mkOption {
         type = types.nullOr types.str;
         default = null;
@@ -201,6 +210,11 @@ in
           "--gossip"
           g
         ]) l.gossip
+        ++ optionals l.gossipDiscover [
+          "--gossip-discover"
+          "--gossip-port"
+          (toString port)
+        ]
         ++ optionals (l.gossipCa != null) [
           "--gossip-ca"
           l.gossipCa
@@ -278,7 +292,10 @@ in
         systemd.services.orbitae-enroll = {
           description = "orbitae first-boot enrolment";
           wantedBy = [ "multi-user.target" ];
-          after = [ "network-online.target" ] ++ optionals lh.enable [ "orbitae-lighthouse.service" ];
+          # Minting needs the local lighthouse (and its etcd); with a token
+          # file we enrol elsewhere, before any local lighthouse can run
+          # (a lighthouse joining etcd needs the mesh first).
+          after = [ "network-online.target" ] ++ optionals (lh.enable && mint) [ "orbitae-lighthouse.service" ];
           wants = [ "network-online.target" ];
           unitConfig.ConditionPathExists = "!${stateDir}/node.pem";
           # Retries until the lighthouse (and its etcd majority) answers.

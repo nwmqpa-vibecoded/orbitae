@@ -3,6 +3,7 @@
 # plane on the lighthouses, workers anywhere on the mesh).
 #
 #   scripts/k8s-test.sh [expected-node-count]
+#   SEED=192.0.2.10 LIGHTHOUSES="192.0.2.10 192.0.2.20 192.0.2.30" scripts/k8s-test.sh 4
 #
 # Runs kubectl on the seed control plane over SSH. Checks:
 #   1. every node Ready, with its mesh IP as InternalIP
@@ -16,12 +17,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 want=${1:-}
-seed=$(nix eval --raw --impure --expr \
-  'let h = import ./deploy/hosts.nix; in (builtins.head (builtins.filter (x: x.seed or false) (builtins.attrValues h))).ip')
+# SEED and LIGHTHOUSES (public addresses) override deploy/hosts.nix.
+seed=${SEED:-$(nix eval --raw --impure --expr \
+  'let h = import ./deploy/hosts.nix; in (builtins.head (builtins.filter (x: x.seed or false) (builtins.attrValues h))).ip')}
 # ssh hands one string to the remote shell: quote every argument.
 kc() { ssh -o BatchMode=yes "root@$seed" "KUBECONFIG=/etc/kubernetes/admin.conf kubectl $(printf '%q ' "$@")"; }
-lighthouses=$(nix eval --raw --impure --expr \
-  'builtins.concatStringsSep " " (map (h: h.ip) (builtins.attrValues (import ./deploy/hosts.nix)))')
+lighthouses=${LIGHTHOUSES:-$(nix eval --raw --impure --expr \
+  'builtins.concatStringsSep " " (map (h: h.ip) (builtins.attrValues (import ./deploy/hosts.nix)))')}
 drops() { # total relay-table drops on every reachable lighthouse
   for ip in $lighthouses; do
     ssh -o BatchMode=yes -o ConnectTimeout=5 "root@$ip" \

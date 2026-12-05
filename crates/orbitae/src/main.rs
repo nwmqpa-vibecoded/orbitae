@@ -7,6 +7,7 @@
 //! orbitae renew          renew the node certificate now (the agent does it on its own)
 //! orbitae token add      register a one-time join token in etcd
 //! orbitae agent          run the node agent (wg0 + paths)
+//! orbitae peers          list mesh nodes from a lighthouse (verified records)
 //! ```
 
 mod agent;
@@ -90,6 +91,25 @@ enum Cmd {
     },
     /// Run the node agent.
     Agent(agent::Args),
+    /// List mesh nodes from the lighthouses' registry, verified against the
+    /// mesh CA: one `name mesh-ip roles` line each, sorted by IP. For
+    /// boot-time discovery on an enrolled node (etcd members, API servers).
+    Peers {
+        #[arg(
+            long = "lighthouse",
+            env = "ORBITAE_LIGHTHOUSE",
+            value_delimiter = ',',
+            required = true
+        )]
+        lighthouses: Vec<String>,
+        #[arg(long, default_value = "/var/lib/orbitae")]
+        state_dir: PathBuf,
+        #[arg(long, env = "ORBITAE_LIGHTHOUSE_CA")]
+        lighthouse_ca: Option<PathBuf>,
+        /// Only nodes with this role.
+        #[arg(long)]
+        role: Option<Role>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -211,6 +231,19 @@ async fn main() -> anyhow::Result<()> {
             cmd: TokenCmd::Add { etcd, roles },
         } => token_add(&etcd, roles).await,
         Cmd::Agent(args) => agent::run(args).await,
+        Cmd::Peers {
+            lighthouses,
+            state_dir,
+            lighthouse_ca,
+            role,
+        } => {
+            for (name, ip, roles) in
+                agent::list_peers(&lighthouses, &state_dir, lighthouse_ca.as_deref(), role).await?
+            {
+                println!("{name} {ip} {roles}");
+            }
+            Ok(())
+        }
     }
 }
 

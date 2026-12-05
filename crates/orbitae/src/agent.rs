@@ -349,6 +349,53 @@ async fn announce(client: &reqwest::Client, lighthouses: &[String], rec: &Signed
     }
 }
 
+/// The registry as the lighthouses serve it, every record verified against
+/// our mesh CA: `(name, mesh IP, roles)`, sorted by IP. Fails if no
+/// lighthouse answered (an empty list would read as "nobody is there").
+pub async fn list_peers(
+    lighthouses: &[String],
+    state_dir: &std::path::Path,
+    lighthouse_ca: Option<&std::path::Path>,
+    role: Option<Role>,
+) -> anyhow::Result<Vec<(String, std::net::Ipv4Addr, String)>> {
+    let state = NodeState::new(state_dir);
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let (_, ca_pem) = state.load_cert(now)?;
+    let tls_ca = crate::tls::lighthouse_ca(lighthouse_ca, state_dir)?;
+    let client = crate::tls::client(tls_ca.as_deref(), Duration::from_secs(5))?;
+    let mut registry = Registry::new();
+    let mut observed = HashMap::new();
+    let mut seen = ObservationSet::default();
+    let mut answered = false;
+    for base in lighthouses {
+        answered |= fetch(
+            &client,
+            base,
+            &ca_pem,
+            now,
+            &mut registry,
+            &mut observed,
+            &mut seen,
+        )
+        .await;
+    }
+    anyhow::ensure!(answered, "no lighthouse answered");
+    registry.expire(now);
+    let mut out: Vec<_> = registry
+        .iter()
+        .filter(|e| role.is_none_or(|r| e.cert.has_role(r)))
+        .map(|e| {
+            (
+                e.cert.name.clone(),
+                e.cert.mesh_ip,
+                Role::join(&e.cert.roles),
+            )
+        })
+        .collect();
+    out.sort_by_key(|(_, ip, _)| *ip);
+    Ok(out)
+}
+
 /// Merge one lighthouse's table into our registry (false if it didn't answer). Every record is verified
 /// here; a lighthouse can withhold records but not forge or alter them.
 async fn fetch(
