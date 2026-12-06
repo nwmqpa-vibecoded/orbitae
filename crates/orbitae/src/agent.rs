@@ -214,8 +214,9 @@ async fn control_loop(
             announce(&client, &args.lighthouses, &rec).await;
             next_announce = unix + i64::from(args.announce_ttl / 3).max(1);
         }
+        let mut answered = false;
         for base in &args.lighthouses {
-            synced |= fetch(
+            answered |= fetch(
                 &client,
                 base,
                 ca_pem,
@@ -226,8 +227,16 @@ async fn control_loop(
             )
             .await;
         }
-        registry.expire(unix);
-        seen.expire(unix);
+        synced |= answered;
+        // Records age out when the lighthouses stop vouching for a node, not
+        // when they stop answering: with no lighthouse reachable (an outage
+        // of the endpoint, which the lighthouses themselves may need to
+        // recover through) the last-known peers stay, or the mesh would
+        // vanish with the control plane.
+        if answered {
+            registry.expire(unix);
+            seen.expire(unix);
+        }
         observed.retain(|node, _| registry.get(node).is_some());
         let remotes = remotes(&registry, &observed, &seen, &cert.name);
         let current = backend.peers()?;
