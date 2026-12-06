@@ -17,13 +17,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 want=${1:-}
-# SEED and LIGHTHOUSES (public addresses) override deploy/hosts.nix.
-seed=${SEED:-$(nix eval --raw --impure --expr \
-  'let h = import ./deploy/hosts.nix; in (builtins.head (builtins.filter (x: x.seed or false) (builtins.attrValues h))).ip')}
+# SEED (the first lighthouse) and LIGHTHOUSES (all of them): public addresses.
+seed=${SEED:?set SEED to the first lighthouse address}
 # ssh hands one string to the remote shell: quote every argument.
 kc() { ssh -o BatchMode=yes "root@$seed" "KUBECONFIG=/etc/kubernetes/admin.conf kubectl $(printf '%q ' "$@")"; }
-lighthouses=${LIGHTHOUSES:-$(nix eval --raw --impure --expr \
-  'builtins.concatStringsSep " " (map (h: h.ip) (builtins.attrValues (import ./deploy/hosts.nix)))')}
+lighthouses=${LIGHTHOUSES:?set LIGHTHOUSES to the lighthouse addresses, space separated}
 drops() { # total relay-table drops on every reachable lighthouse
   for ip in $lighthouses; do
     ssh -o BatchMode=yes -o ConnectTimeout=5 "root@$ip" \

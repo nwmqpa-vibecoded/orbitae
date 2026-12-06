@@ -71,46 +71,34 @@ ORBITAE_BIN=/opt/nixhome/result-orbitae/bin/orbitae ./scripts/vm-test.sh   # e2e
 - `overlays.default` adds `pkgs.orbitae`; `nixosModules.default` is `services.orbitae` (`nix/module.nix`): `lighthouse`, `enroll` (first boot, oneshot) and `agent`.
 - The package source is only `Cargo.*` and `crates/`, so editing scripts or docs doesn't trigger a rebuild.
 
-## Deploy (Hetzner)
+## Deploying
 
-Three lighthouses (`deploy/hosts.nix`), each running etcd, the lighthouse API and a hub agent.
-
-```bash
-deploy/gen-secrets.sh                 # once: deploy/secrets/ (gitignored) + deploy/wg-lh-pubkeys.json
-deploy/deploy.sh install lh-hel1      # wipes the VM, installs NixOS (nixos-anywhere, builds on the target)
-deploy/deploy.sh switch lh-hel1       # later changes: push secrets, rebuild, switch
-```
-
-- **etcd rides a static WireGuard underlay** (`wg-lh`, UDP 51821, `10.99.0.0/24`) between the lighthouses, not the orbitae mesh.
-  The mesh needs etcd to issue its certificates, so etcd can't depend on it. Ports 2379/2380 are open only on `wg-lh`.
-- **Secrets** live in `/var/lib/orbitae-secrets`, pushed over SSH and never in the Nix store.
-  The lighthouse service runs as a dynamic user and gets the keys through systemd credentials.
-  The mesh CA key sits on every lighthouse (they all issue) and in `deploy/secrets/` on the deploying machine.
-- **Lighthouses enrol themselves:** `orbitae-enroll` mints a one-time `lighthouse` token in etcd (`orbitae token add`) and enrols against `127.0.0.1`.
-  It retries until etcd has a majority. Other nodes need `services.orbitae.enroll.tokenFile`.
-- **The API uses a self-signed TLS certificate** for the three IPs. Clients pin `deploy/secrets/tls-ca.pem` (`--lighthouse-ca`).
-- **Open ports:** TCP 22, TCP 8443 (API), UDP 51830 (mesh), UDP 51821 (underlay).
-
-Join a worker (any Linux host with the binary, behind NAT or not):
+The fleet configuration (inventory, installer, secrets) lives outside this repository: it imports `nixosModules.mesh` and sets `services.orbitae.package` to the release binary, `packages.<system>.orbitae-bin` (see below).
+A host needs a lighthouse endpoint and a one-time join token:
 
 ```bash
-ssh root@192.0.2.10 orbitae token add --etcd http://127.0.0.1:2379 --roles worker > token   # one-time
-ORBITAE_JOIN_TOKEN=$(cat token) orbitae enroll --lighthouse https://192.0.2.10:8443 \
-  --name my-node --roles worker --lighthouse-ca deploy/secrets/tls-ca.pem && rm token
-sudo scripts/install-agent.sh https://192.0.2.20:8443,https://192.0.2.10:8443,https://192.0.2.30:8443
+orbitae token add ... > token        # on a lighthouse, or POST /v1/tokens with the admin token
+ORBITAE_JOIN_TOKEN=$(cat token) orbitae enroll --lighthouse https://<endpoint> \
+  --name my-node --roles worker && rm token
+sudo scripts/install-agent.sh https://<endpoint>
 ```
 
 `install-agent.sh` installs the agent as an enabled systemd service (`orbitae agent --lighthouse ...` runs it in the foreground instead).
 On NixOS: `services.orbitae.enroll.tokenFile` + `services.orbitae.agent`.
+
+### Release binaries
+
+Pushing a tag `vX.Y.Z` (matching the workspace version) runs `.github/workflows/release.yml`: it builds `orbitae` for x86_64 and aarch64 Linux and attaches them to a GitHub release.
+`scripts/update-release.sh` pins their hashes in `nix/release.json`; `packages.<system>.orbitae-bin` fetches the binary and patches it for NixOS (`autoPatchelfHook`), so a host installs it without compiling the crate.
 
 ## Kubernetes (kubeadm over the mesh)
 
 The lighthouses are the kubeadm control plane (`services.orbitae.kubernetes`, `nix/kubernetes.nix`).
 It follows the layout of `nebulis-proxmox/nixos`: NixOS owns the packages, CRI-O, the kubelet unit and the cluster CAs, and kubeadm owns `/etc/kubernetes`.
 
-- **Shared CAs:** the cluster CAs (`deploy/secrets/k8s/`: ca, front-proxy-ca, sa) are shared secrets.
+- **Shared CAs:** the cluster CAs (ca, front-proxy-ca, sa) are shared secrets.
   So any control plane can mint a one-hour admin kubeconfig, create its own bootstrap token and join, and every control plane runs the same idempotent units.
-  The seed (`seed = true` in `deploy/hosts.nix`) runs `kubeadm init` and applies flannel.
+  The seed runs `kubeadm init` and applies flannel.
 - **Mesh addresses:** node IPs are mesh IPs, the API endpoint is `k8s-api.orbitae.internal` (the seed's mesh IP for now), and flannel runs VXLAN with `--iface=wg0`.
 - **External etcd:** the API stores its data in the lighthouses' etcd, over the underlay.
 - **Subnets:** pods use `10.244.0.0/16`. Services use `10.112.0.0/16`, because kubeadm's default `10.96.0.0/12` contains the mesh.
