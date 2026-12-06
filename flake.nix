@@ -25,10 +25,17 @@
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
-      packages = forAllSystems (pkgs: rec {
-        orbitae = pkgs.callPackage ./nix/package.nix { };
-        default = orbitae;
-      });
+      packages = forAllSystems (
+        pkgs:
+        rec {
+          orbitae = pkgs.callPackage ./nix/package.nix { };
+          default = orbitae;
+        }
+        # The release binary (no compile); Linux only.
+        // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          orbitae-bin = pkgs.callPackage ./nix/package-bin.nix { };
+        }
+      );
 
       overlays.default = final: _prev: {
         orbitae = final.callPackage ./nix/package.nix { };
