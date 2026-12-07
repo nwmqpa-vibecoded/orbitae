@@ -14,6 +14,7 @@ mod agent;
 mod api;
 mod cache;
 mod lighthouse;
+mod metrics;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // relaying is Linux-only
 mod relay;
 mod state;

@@ -22,18 +22,19 @@
 //! plain HTTP behind a TLS-terminating gateway (`--trusted-proxy`). See
 //! [`crate::tls`] for what plain HTTP would expose.
 //!
-//! TODO(prod): rate-limit `/v1/enroll`. (or sit behind Pangolin/Cloudflare): the join token
-//! travels in the request body. Rate-limit `/v1/enroll`.
+//! The join token travels in the request body, hence TLS here or in front;
+//! the endpoints that check a secret are rate limited per client.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::extract::{ConnectInfo, FromRequestParts, State};
+use axum::extract::{ConnectInfo, FromRequestParts, MatchedPath, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -118,6 +119,10 @@ pub struct Args {
     /// from it are trusted for `X-Forwarded-For`.
     #[arg(long = "trusted-proxy", value_delimiter = ',')]
     trusted_proxies: Vec<ipnet::IpNet>,
+    /// Serve Prometheus metrics on this address (`GET /metrics`). Off by
+    /// default; keep it away from the public network.
+    #[arg(long)]
+    metrics_listen: Option<SocketAddr>,
 }
 
 pub struct App {
@@ -131,6 +136,8 @@ pub struct App {
     pub admin_token: Option<TokenHash>,
     /// Per-client limit on the endpoints that check a secret.
     pub limiter: RateLimiter,
+    /// Requests answered, by route and status code.
+    requests: Mutex<BTreeMap<(String, u16), u64>>,
 }
 
 /// Fixed-window limiter per client address: `per_minute` requests in each
@@ -221,6 +228,7 @@ impl App {
             trusted_proxies: Vec::new(),
             admin_token: None,
             limiter: RateLimiter::default(),
+            requests: Mutex::default(),
         }
     }
 
@@ -276,6 +284,71 @@ impl App {
     }
 }
 
+/// Count answered requests. Only routes we serve are seen (`route_layer`), so
+/// the labels stay bounded whatever clients ask for.
+async fn count(
+    State(app): State<Arc<App>>,
+    path: MatchedPath,
+    req: Request,
+    next: Next,
+) -> Response {
+    let resp = next.run(req).await;
+    let key = (path.as_str().to_owned(), resp.status().as_u16());
+    let mut requests = app.requests.lock().unwrap_or_else(|e| e.into_inner());
+    *requests.entry(key).or_default() += 1;
+    resp
+}
+
+async fn render_metrics(app: Arc<App>) -> String {
+    let store_up = app.allocator.store().ready().await;
+    // The table the nodes would get: expired records are not counted.
+    app.snapshot();
+    let mut t = crate::metrics::Text::default();
+    t.family("orbitae_lighthouse_info", "gauge", "Version running.");
+    t.sample(
+        "orbitae_lighthouse_info",
+        &[("version", env!("CARGO_PKG_VERSION"))],
+        1,
+    );
+    t.gauge(
+        "orbitae_lighthouse_store_up",
+        "Whether the allocation store can commit.",
+        u8::from(store_up),
+    );
+    {
+        let reg = app.registry.lock().unwrap();
+        let lighthouses = reg
+            .records
+            .iter()
+            .filter(|e| e.cert.has_role(Role::Lighthouse))
+            .count();
+        t.gauge(
+            "orbitae_lighthouse_registry_nodes",
+            "Nodes with a live announcement.",
+            reg.records.len(),
+        );
+        t.gauge(
+            "orbitae_lighthouse_registry_lighthouses",
+            "Lighthouses with a live announcement.",
+            lighthouses,
+        );
+    }
+    t.family(
+        "orbitae_lighthouse_requests_total",
+        "counter",
+        "API requests answered.",
+    );
+    let requests = app.requests.lock().unwrap_or_else(|e| e.into_inner());
+    for ((path, code), n) in requests.iter() {
+        t.sample(
+            "orbitae_lighthouse_requests_total",
+            &[("path", path), ("code", &code.to_string())],
+            n,
+        );
+    }
+    t.finish()
+}
+
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/v1/enroll", post(enroll))
@@ -285,6 +358,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/peers", get(peers))
         .route("/v1/observations", post(observations))
         .route("/readyz", get(readyz))
+        .route_layer(middleware::from_fn_with_state(app.clone(), count))
         .with_state(app)
 }
 
@@ -355,6 +429,14 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             },
             Duration::from_secs(args.gossip_secs),
         ));
+    }
+    if let Some(listen) = args.metrics_listen {
+        let app = app.clone();
+        crate::metrics::serve(
+            listen,
+            Arc::new(move || Box::pin(render_metrics(app.clone()))),
+        )
+        .await?;
     }
     let svc = router(app).into_make_service_with_connect_info::<SocketAddr>();
 
@@ -1390,5 +1472,25 @@ mod tests {
         assert!(!valid_name("Home"));
         assert!(!valid_name("-x"));
         assert!(!valid_name("a.b"));
+    }
+
+    #[tokio::test]
+    async fn metrics_count_requests_and_the_registry() {
+        let (app, _store) = app().await;
+        let service = router(app.clone());
+        for path in ["/readyz", "/readyz", "/nowhere"] {
+            let req = Request::get(path).body(Body::empty()).unwrap();
+            tower::ServiceExt::oneshot(service.clone(), req)
+                .await
+                .unwrap();
+        }
+        let text = render_metrics(app).await;
+        assert!(
+            text.contains(r#"orbitae_lighthouse_requests_total{path="/readyz",code="200"} 2"#),
+            "{text}"
+        );
+        assert!(!text.contains("nowhere"), "{text}");
+        assert!(text.contains("orbitae_lighthouse_registry_nodes 0"));
+        assert!(text.contains("orbitae_lighthouse_store_up 1"));
     }
 }

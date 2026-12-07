@@ -19,6 +19,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ipnet::Ipv4Net;
@@ -26,7 +27,7 @@ use orbitae_core::{
     Announcement, NodeCert, NodeKeys, Observation, ObservationSet, Registry, Role,
     SignedAnnouncement, SignedObservation,
 };
-use orbitae_nat::{Config, PathTable, Remote};
+use orbitae_nat::{Config, PathState, PathTable, Remote};
 use orbitae_wg::{Backend, FakeBackend, Peer, PeerStats, PublicKey};
 
 use crate::api::{
@@ -79,6 +80,10 @@ pub struct Args {
     /// Kubernetes pod network on this node). Repeatable or comma-separated.
     #[arg(long = "relay-allow", value_delimiter = ',')]
     relay_allow: Vec<ipnet::IpNet>,
+    /// Serve Prometheus metrics on this address (`GET /metrics`). Off by
+    /// default; keep it away from the public network.
+    #[arg(long)]
+    metrics_listen: Option<SocketAddr>,
 }
 
 pub async fn run(args: Args) -> anyhow::Result<()> {
@@ -177,6 +182,21 @@ async fn control_loop(
     if args.lighthouses.is_empty() {
         tracing::warn!("no --lighthouse given: this node will not find any peers");
     }
+    // What the last tick saw, for the metrics listener.
+    let scrape = Arc::new(Mutex::new(String::new()));
+    if let Some(listen) = args.metrics_listen {
+        let scrape = scrape.clone();
+        crate::metrics::serve(
+            listen,
+            Arc::new(move || {
+                let text = scrape.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                Box::pin(async move { text })
+            }),
+        )
+        .await?;
+    }
+    let mut last_sync = 0i64;
+    let mut up: BTreeMap<&str, bool> = BTreeMap::new();
     let mut ticker = tokio::time::interval(Duration::from_secs(args.tick_secs));
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
@@ -231,7 +251,7 @@ async fn control_loop(
         }
         let mut answered = false;
         for base in &args.lighthouses {
-            answered |= fetch(
+            let ok = fetch(
                 &client,
                 base,
                 ca_pem,
@@ -241,8 +261,13 @@ async fn control_loop(
                 &mut seen,
             )
             .await;
+            up.insert(base, ok);
+            answered |= ok;
         }
         synced |= answered;
+        if answered {
+            last_sync = unix;
+        }
         // Records age out when the lighthouses stop vouching for a node, not
         // when they stop answering: with no lighthouse reachable (an outage
         // of the endpoint, which the lighthouses themselves may need to
@@ -285,6 +310,17 @@ async fn control_loop(
                 next_publish = unix + i64::from(OBSERVATION_TTL / 3);
             }
         }
+        if args.metrics_listen.is_some() {
+            let text = render_metrics(&Snapshot {
+                cert: &cert,
+                registry: &registry,
+                lighthouses: &up,
+                last_sync,
+                stats: &stats,
+                paths,
+            });
+            *scrape.lock().unwrap_or_else(|e| e.into_inner()) = text;
+        }
         if !synced {
             continue;
         }
@@ -298,6 +334,106 @@ async fn control_loop(
             backend.apply(&steps)?;
         }
     }
+}
+
+/// What one tick knows, for the metrics.
+struct Snapshot<'a> {
+    cert: &'a NodeCert,
+    registry: &'a Registry,
+    lighthouses: &'a BTreeMap<&'a str, bool>,
+    /// When a lighthouse last answered (0: not since the agent started).
+    last_sync: i64,
+    /// The peers on the interface, as the kernel reports them.
+    stats: &'a BTreeMap<PublicKey, PeerStats>,
+    paths: &'a PathTable,
+}
+
+fn render_metrics(s: &Snapshot) -> String {
+    let mut t = crate::metrics::Text::default();
+    t.family("orbitae_agent_info", "gauge", "This node.");
+    t.sample(
+        "orbitae_agent_info",
+        &[
+            ("node", &s.cert.name),
+            ("mesh_ip", &s.cert.mesh_ip.to_string()),
+            ("version", env!("CARGO_PKG_VERSION")),
+        ],
+        1,
+    );
+    t.gauge(
+        "orbitae_agent_certificate_expiry_timestamp_seconds",
+        "When this node's mesh certificate expires.",
+        s.cert.not_after_unix,
+    );
+    t.family(
+        "orbitae_agent_lighthouse_up",
+        "gauge",
+        "Whether the last fetch from this lighthouse worked.",
+    );
+    for (url, up) in s.lighthouses {
+        t.sample(
+            "orbitae_agent_lighthouse_up",
+            &[("lighthouse", url)],
+            u8::from(*up),
+        );
+    }
+    t.gauge(
+        "orbitae_agent_last_sync_timestamp_seconds",
+        "When a lighthouse last answered (0: not since the agent started).",
+        s.last_sync,
+    );
+    t.gauge(
+        "orbitae_agent_registry_nodes",
+        "Nodes this agent knows, itself included.",
+        s.registry.len(),
+    );
+    t.gauge(
+        "orbitae_agent_wireguard_peers",
+        "Peers configured on the interface.",
+        s.stats.len(),
+    );
+
+    let others = || s.registry.iter().filter(|e| e.cert.name != s.cert.name);
+    t.family(
+        "orbitae_agent_peer_handshake_age_seconds",
+        "gauge",
+        "Time since the last WireGuard handshake with a peer (absent: none yet).",
+    );
+    for e in others() {
+        let age = s
+            .stats
+            .get(&e.cert.wg_pubkey)
+            .and_then(|p| p.handshake_age_secs);
+        if let Some(age) = age {
+            t.sample(
+                "orbitae_agent_peer_handshake_age_seconds",
+                &[("peer", &e.cert.name)],
+                age,
+            );
+        }
+    }
+    // Relays reach every node directly, and have no path states to report.
+    if !s.paths.is_hub() {
+        t.family(
+            "orbitae_agent_peer_path",
+            "gauge",
+            "How a peer is being reached (1 for the current state).",
+        );
+        for e in others() {
+            let state = match s.paths.state(&e.cert.wg_pubkey) {
+                Some(PathState::Direct { .. }) => "direct",
+                Some(PathState::Relayed { .. }) => "relayed",
+                Some(PathState::Punching { .. }) => "punching",
+                None => continue,
+            };
+            t.sample(
+                "orbitae_agent_peer_path",
+                &[("peer", &e.cert.name), ("state", state)],
+                1,
+            );
+        }
+    }
+    t.finish()
 }
 
 fn sign_announcement(

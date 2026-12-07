@@ -117,6 +117,21 @@ It follows the layout of `nebulis-proxmox/nixos`: NixOS owns the packages, CRI-O
 scripts/k8s-test.sh 4   # nodes Ready on mesh IPs; pod->pod on every node pair; DNS; services; API via service; no relay drops
 ```
 
+## Monitoring and restarts
+
+`--metrics-listen ADDR` (module: `lighthouse.metricsListen`, `agent.metricsListen`) serves Prometheus metrics on `/metrics`, off by default and without authentication: keep it on the mesh.
+
+| metric | alert when |
+|---|---|
+| `orbitae_agent_certificate_expiry_timestamp_seconds` | under a week away: renewal is failing |
+| `orbitae_agent_lighthouse_up`, `orbitae_agent_last_sync_timestamp_seconds` | no lighthouse answers |
+| `orbitae_agent_peer_handshake_age_seconds`, `orbitae_agent_peer_path` | a peer stops handshaking, or stays relayed |
+| `orbitae_lighthouse_store_up` | allocations can't be committed |
+| `orbitae_lighthouse_registry_nodes` | fewer nodes announce than you run |
+| `orbitae_lighthouse_requests_total{path,code}` | refusals or rate limiting (429) climb |
+
+The agent saves the last table the lighthouses served (`peers.json` in its state directory, records still signed). A node that reboots while no lighthouse answers rejoins the mesh from it; nothing in it outlives its certificate, and it is dropped once a lighthouse has been answering for half an announcement lifetime without it.
+
 ## Roadmap / TODO
 
 1. ~~Signed records + cert issuance~~
@@ -138,7 +153,6 @@ Also open:
 - CA rotation (nodes trust exactly one CA, pinned at enrolment); an allocation-delete (revoke) CLI
 - several lighthouses: a node behind symmetric NAT is seen at a different port by each; the punch rotates through them, but only relaying works there
 - relay next to other firewalls: a `drop` forward policy elsewhere (Docker, `FORWARD DROP`) still applies
-- rate limiting on `/v1/enroll`
 - full chain verification (rustls-webpki)
 - a real IANA PEN to replace `1.3.6.1.4.1.99999`
 - sd-notify

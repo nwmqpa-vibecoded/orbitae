@@ -127,6 +127,15 @@ in
         type = types.bool;
         default = false;
       };
+      metricsListen = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "0.0.0.0:9586";
+        description = ''
+          Serve Prometheus metrics on this address (`/metrics`). No firewall
+          port is opened: scrape over the mesh, or open it yourself.
+        '';
+      };
       extraArgs = mkOption {
         type = types.listOf types.str;
         default = [ ];
@@ -196,6 +205,15 @@ in
       openFirewall = mkOption {
         type = types.bool;
         default = true;
+      };
+      metricsListen = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "0.0.0.0:9587";
+        description = ''
+          Serve Prometheus metrics on this address (`/metrics`). No firewall
+          port is opened: scrape over the mesh, or open it yourself.
+        '';
       };
       extraArgs = mkOption {
         type = types.listOf types.str;
@@ -267,6 +285,10 @@ in
           "--trusted-proxy"
           p
         ]) l.trustedProxies
+        ++ optionals (l.metricsListen != null) [
+          "--metrics-listen"
+          l.metricsListen
+        ]
         ++ l.extraArgs;
         port = lib.toInt (lib.last (lib.splitString ":" l.listen));
       in
@@ -398,6 +420,10 @@ in
         ++ optionals (a.relayAllow != [ ]) [
           "--relay-allow"
           (lib.concatStringsSep "," a.relayAllow)
+        ]
+        ++ optionals (a.metricsListen != null) [
+          "--metrics-listen"
+          a.metricsListen
         ]
         ++ a.extraArgs;
       in
