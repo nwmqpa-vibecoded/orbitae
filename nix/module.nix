@@ -94,6 +94,15 @@ in
           roots: a new lighthouse finds the others through them.
         '';
       };
+      enrollRateLimit = mkOption {
+        type = types.ints.unsigned;
+        default = 30;
+        description = ''
+          Requests per minute and client address for the endpoints that check
+          a secret (enrolment, token minting); 0 turns the limit off. Behind a
+          gateway the client is the one in `X-Forwarded-For`.
+        '';
+      };
       adminTokenFile = mkOption {
         type = types.nullOr types.str;
         default = null;
@@ -240,6 +249,10 @@ in
           "--gossip-endpoint"
           e
         ]) l.gossipEndpoints
+        ++ [
+          "--enroll-rate-limit"
+          (toString l.enrollRateLimit)
+        ]
         ++ optionals (l.adminTokenFile != null) [
           "--admin-token-file"
           "%d/admin.token"

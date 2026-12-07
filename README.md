@@ -88,8 +88,11 @@ On NixOS: `services.orbitae.enroll.tokenFile` + `services.orbitae.agent`.
 
 ### Release binaries
 
-Pushing a tag `vX.Y.Z` (matching the workspace version) runs `.github/workflows/release.yml`: it builds `orbitae` for x86_64 and aarch64 Linux and attaches them to a GitHub release.
-`scripts/update-release.sh` pins their hashes in `nix/release.json`; `packages.<system>.orbitae-bin` fetches the binary and patches it for NixOS (`autoPatchelfHook`), so a host installs it without compiling the crate.
+`scripts/release.sh vX.Y.Z` (version already in `Cargo.toml`, committed on `main`) checks formatting, clippy and the tests, tags, and pushes the tag.
+`.github/workflows/release.yml` then builds `orbitae` for x86_64 and aarch64 Linux, publishes a GitHub release with both binaries and their checksums, and commits their hashes to `nix/release.json` on `main`.
+`packages.<system>.orbitae-bin` fetches the pinned binary and patches it for NixOS (`autoPatchelfHook`), so a host installs it without compiling the crate.
+`scripts/update-release.sh` pins a release by hand if the workflow's commit didn't land.
+CI (`.github/workflows/ci.yml`) runs format, clippy (warnings are errors) and the tests on every push and pull request.
 
 ## Kubernetes (kubeadm over the mesh)
 

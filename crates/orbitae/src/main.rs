@@ -31,6 +31,8 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+// Parsed once at startup: the size difference doesn't matter.
+#[allow(clippy::large_enum_variant)]
 enum Cmd {
     /// CA management.
     Ca {

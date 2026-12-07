@@ -31,7 +31,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, FromRequestParts, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -103,6 +104,11 @@ pub struct Args {
     /// `Authorization: Bearer`). Without it, that endpoint is off.
     #[arg(long)]
     admin_token_file: Option<PathBuf>,
+    /// Requests per minute and client address for `POST /v1/enroll` and
+    /// `POST /v1/tokens` (the endpoints that check a secret); 0 turns the
+    /// limit off. Behind a gateway the client is the `X-Forwarded-For` one.
+    #[arg(long, default_value_t = 30)]
+    enroll_rate_limit: u32,
     /// Serve HTTPS with this certificate chain (PEM). Reloaded on SIGHUP.
     #[arg(long, requires = "tls_key")]
     tls_cert: Option<PathBuf>,
@@ -123,6 +129,73 @@ pub struct App {
     pub trusted_proxies: Vec<ipnet::IpNet>,
     /// Hash of the admin token for `POST /v1/tokens` (None: endpoint off).
     pub admin_token: Option<TokenHash>,
+    /// Per-client limit on the endpoints that check a secret.
+    pub limiter: RateLimiter,
+}
+
+/// Fixed-window limiter per client address: `per_minute` requests in each
+/// minute (0: unlimited). Memory-only; each lighthouse counts for itself.
+#[derive(Default)]
+pub struct RateLimiter {
+    per_minute: u32,
+    hits: Mutex<HashMap<IpAddr, (i64, u32)>>,
+}
+
+impl RateLimiter {
+    pub fn new(per_minute: u32) -> Self {
+        Self {
+            per_minute,
+            hits: Mutex::default(),
+        }
+    }
+
+    pub fn allow(&self, client: IpAddr, now: i64) -> bool {
+        if self.per_minute == 0 {
+            return true;
+        }
+        let mut hits = self.hits.lock().unwrap_or_else(|e| e.into_inner());
+        if hits.len() > 10_000 {
+            hits.retain(|_, (start, _)| now - *start < 60);
+        }
+        let entry = hits.entry(client).or_insert((now, 0));
+        if now - entry.0 >= 60 {
+            *entry = (now, 0);
+        }
+        entry.1 = entry.1.saturating_add(1);
+        entry.1 <= self.per_minute
+    }
+}
+
+/// The caller of an endpoint that checks a secret: refused (429) once it is
+/// over the limit. The address is the peer's, or the `X-Forwarded-For` one
+/// behind a trusted gateway. Unknown (tests, no connection info): allowed.
+struct Limited;
+
+impl FromRequestParts<Arc<App>> for Limited {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, Response> {
+        // axum's extractor also understands the test helper's MockConnectInfo.
+        let Ok(ConnectInfo(from)) = ConnectInfo::<SocketAddr>::from_request_parts(parts, app).await
+        else {
+            return Ok(Self);
+        };
+        let forwarded = parts
+            .headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok());
+        let client = crate::tls::client_ip(from.ip(), forwarded, &app.trusted_proxies)
+            .unwrap_or_else(|| from.ip());
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        if app.limiter.allow(client, now) {
+            return Ok(Self);
+        }
+        tracing::warn!(%client, "rate limited");
+        let mut resp = error(StatusCode::TOO_MANY_REQUESTS, "too many requests");
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        Err(resp)
+    }
 }
 
 #[derive(Default)]
@@ -147,6 +220,7 @@ impl App {
             registry: Mutex::default(),
             trusted_proxies: Vec::new(),
             admin_token: None,
+            limiter: RateLimiter::default(),
         }
     }
 
@@ -253,6 +327,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             .unwrap_or(time::Duration::days(args.cert_days)),
     );
     app.trusted_proxies = args.trusted_proxies.clone();
+    app.limiter = RateLimiter::new(args.enroll_rate_limit);
     if let Some(path) = &args.admin_token_file {
         let token = std::fs::read_to_string(path)?;
         let token = token.trim();
@@ -393,7 +468,11 @@ fn error(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(ErrorBody { error: msg.into() })).into_response()
 }
 
-async fn enroll(State(app): State<Arc<App>>, Json(req): Json<EnrollRequest>) -> Response {
+async fn enroll(
+    State(app): State<Arc<App>>,
+    _: Limited,
+    Json(req): Json<EnrollRequest>,
+) -> Response {
     // 1. Proof of possession + WireGuard key binding.
     let csr = match CsrInfo::verify_pem(&req.csr_pem) {
         Ok(c) => c,
@@ -501,6 +580,7 @@ pub fn new_token() -> std::io::Result<String> {
 
 async fn mint_token(
     State(app): State<Arc<App>>,
+    _: Limited,
     headers: axum::http::HeaderMap,
     Json(req): Json<TokenRequest>,
 ) -> Response {
@@ -701,6 +781,69 @@ mod tests {
             .to_bytes()
             .to_vec();
         (status, body)
+    }
+
+    #[tokio::test]
+    async fn secret_checking_endpoints_are_rate_limited_per_client() {
+        use axum::extract::connect_info::MockConnectInfo;
+        let (mut app, _) = {
+            let (app, mem) = app().await;
+            (Arc::try_unwrap(app).ok().expect("sole owner"), mem)
+        };
+        app.limiter = RateLimiter::new(2);
+        app.trusted_proxies = vec!["10.0.0.0/24".parse().unwrap()];
+        let app = Arc::new(app);
+
+        let bad = EnrollRequest {
+            csr_pem: NodeKeys::generate().csr_pem("x").unwrap(),
+            token: "nope".into(),
+            roles: vec![Role::Worker],
+        };
+        let send = |from: &str, forwarded: Option<&str>| {
+            let mut req = Request::post("/v1/enroll").header("content-type", "application/json");
+            if let Some(f) = forwarded {
+                req = req.header("x-forwarded-for", f);
+            }
+            let req = req
+                .body(Body::from(serde_json::to_vec(&bad).unwrap()))
+                .unwrap();
+            let router =
+                router(app.clone()).layer(MockConnectInfo(from.parse::<SocketAddr>().unwrap()));
+            async move { router.oneshot(req).await.unwrap() }
+        };
+
+        // Two refusals for the secret, the third for the rate.
+        assert_eq!(
+            send("192.0.2.1:1", None).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send("192.0.2.1:2", None).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        let limited = send("192.0.2.1:3", None).await;
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(limited.headers()[header::RETRY_AFTER], "60");
+        // Another client is unaffected.
+        assert_eq!(
+            send("192.0.2.9:1", None).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        // Behind a trusted gateway the client is the forwarded address.
+        for _ in 0..2 {
+            assert_eq!(
+                send("10.0.0.1:1", Some("198.51.100.7")).await.status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert_eq!(
+            send("10.0.0.1:1", Some("198.51.100.7")).await.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            send("10.0.0.1:1", Some("198.51.100.8")).await.status(),
+            StatusCode::FORBIDDEN
+        );
     }
 
     #[tokio::test]
