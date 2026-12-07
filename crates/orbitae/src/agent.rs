@@ -157,6 +157,21 @@ async fn control_loop(
     // Until a lighthouse has answered, our registry is empty, not "everyone
     // left": reconciling then would remove the peers a restart kept.
     let mut synced = false;
+    // What the lighthouses last served, from before a restart: enough to
+    // rejoin the mesh while none of them answers.
+    let cache_path = state.dir.join("peers.json");
+    let started = time::OffsetDateTime::now_utc().unix_timestamp();
+    if let Some(table) = crate::cache::load(&cache_path, ca_pem, started) {
+        tracing::info!(
+            peers = table.registry.len(),
+            "restored the last known peers"
+        );
+        (registry, observed, seen) = (table.registry, table.observed, table.seen);
+        synced = true;
+    }
+    let mut saved: Vec<u8> = Vec::new();
+    // Since when a lighthouse has been answering without a gap.
+    let mut answering_since: Option<i64> = None;
     let tls_ca = crate::tls::lighthouse_ca(args.lighthouse_ca.as_deref(), &state.dir)?;
     let client = crate::tls::client(tls_ca.as_deref(), Duration::from_secs(3))?;
     if args.lighthouses.is_empty() {
@@ -232,12 +247,25 @@ async fn control_loop(
         // when they stop answering: with no lighthouse reachable (an outage
         // of the endpoint, which the lighthouses themselves may need to
         // recover through) the last-known peers stay, or the mesh would
-        // vanish with the control plane.
-        if answered {
+        // vanish with the control plane. A lighthouse that just came back
+        // has an empty table until nodes announce again, so nothing expires
+        // before it has answered for half an announcement lifetime.
+        answering_since = answered.then(|| answering_since.unwrap_or(unix));
+        if answering_since.is_some_and(|t| unix - t >= i64::from(args.announce_ttl / 2)) {
             registry.expire(unix);
             seen.expire(unix);
         }
         observed.retain(|node, _| registry.get(node).is_some());
+        if answered && !registry.is_empty() {
+            let table = crate::cache::encode(&registry, &observed, &seen);
+            let bytes = serde_json::to_vec(&table)?;
+            if bytes != saved {
+                match crate::cache::save(&cache_path, table, unix) {
+                    Ok(()) => saved = bytes,
+                    Err(e) => tracing::warn!(error = %e, "could not save the peer cache"),
+                }
+            }
+        }
         let remotes = remotes(&registry, &observed, &seen, &cert.name);
         let current = backend.peers()?;
         let stats: BTreeMap<PublicKey, PeerStats> = current
