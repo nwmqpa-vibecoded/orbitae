@@ -7,7 +7,7 @@
 //! <state_dir>/ca.pem         trusted CA (mesh)
 //! <state_dir>/lighthouse-ca.pem  CA for the lighthouse API's TLS (optional,
 //!                            saved by `enroll --lighthouse-ca`)
-//! <state_dir>/seq            announcement sequence number (only ever goes up)
+//! <state_dir>/seq            last announcement sequence number (see next_seq)
 //! ```
 //!
 //! Keys are created once and **reused on every enrolment attempt**: the
@@ -92,14 +92,20 @@ impl NodeState {
         Ok(std::fs::read_to_string(self.path("node.pem"))?)
     }
 
-    /// Next announcement sequence number, persisted before use so it never repeats.
-    pub fn next_seq(&self) -> anyhow::Result<u64> {
+    /// Next announcement sequence number: the time, or one past the last one
+    /// if the clock hasn't moved on. Persisted before use so it never repeats.
+    ///
+    /// Peers keep the highest number they have seen for a node name, so a
+    /// plain counter would make a reinstalled node (counter gone, new keys)
+    /// lose to its former self until that record expired. The time doesn't
+    /// start over.
+    pub fn next_seq(&self, now_unix: i64) -> anyhow::Result<u64> {
         let path = self.path("seq");
         let cur: u64 = std::fs::read_to_string(&path)
             .ok()
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or(0);
-        let next = cur + 1;
+        let next = (cur + 1).max(u64::try_from(now_unix).unwrap_or(0));
         std::fs::write(&path, next.to_string())?;
         Ok(next)
     }
@@ -226,4 +232,26 @@ pub async fn renew(
         return Ok(cert);
     }
     Err(last_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sequence_numbers_never_repeat_and_outlive_a_reinstall() {
+        let dir = std::env::temp_dir().join(format!("orbitae-seq-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = NodeState::new(&dir);
+        // A counter from an older version jumps to the time.
+        std::fs::write(dir.join("seq"), "41").unwrap();
+        assert_eq!(state.next_seq(1_000_000).unwrap(), 1_000_000);
+        // Same second, or a clock set back: still goes up.
+        assert_eq!(state.next_seq(1_000_000).unwrap(), 1_000_001);
+        assert_eq!(state.next_seq(5).unwrap(), 1_000_002);
+        // Reinstalled later: nothing left on disk, yet past what peers hold.
+        std::fs::remove_file(dir.join("seq")).unwrap();
+        assert_eq!(state.next_seq(2_000_000).unwrap(), 2_000_000);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -445,8 +445,9 @@ fn sign_announcement(
 ) -> anyhow::Result<SignedAnnouncement> {
     let ann = Announcement {
         node: cert.name.clone(),
-        // Persisted before use: a restart never reuses a sequence number.
-        seq: state.next_seq()?,
+        // Persisted before use: a restart never reuses a sequence number, and
+        // a reinstall starts past the old ones.
+        seq: state.next_seq(now)?,
         issued_at: now,
         ttl_secs: args.announce_ttl,
         wg_pubkey: keys.wg_public(),
